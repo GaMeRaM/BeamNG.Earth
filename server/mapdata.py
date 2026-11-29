@@ -453,7 +453,7 @@ def _resident(arrays):
     return sum(v.nbytes for v in arrays.values() if getattr(v, "flags", None) is not None and v.flags.writeable)
 
 
-_SLOTS = ("filename", "filename2", "name", "obj", "path")   # (attributes some built-in exceptions keep outside __dict__)
+_SLOTS = ("filename", "filename2", "winerror", "name", "obj", "path")   # (fields some exceptions keep outside __dict__)
 
 
 def _bare_error(e):
@@ -470,6 +470,10 @@ def _bare_error(e):
         for a in _SLOTS:
             if a not in out.__dict__ and getattr(e, a, None) is not None:
                 setattr(out, a, getattr(e, a))
+        # On Windows an explicit winerror=None can format as "[WinError None]",
+        # whereas a Win32 error field omitted by the constructor prints "[Errno ...]".
+        if isinstance(e, OSError) and hasattr(e, "winerror") and e.winerror is None and str(out) != str(e):
+            out.winerror = None
         if type(out) is not type(e) or str(out) != str(e) or any(getattr(out, a, None) != getattr(e, a, None)
                                                                  for a in _SLOTS):
             return None
