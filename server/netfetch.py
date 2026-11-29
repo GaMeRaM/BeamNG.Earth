@@ -250,10 +250,36 @@ POLICIES = {
     # camera rises above the clouds; public domain, no key)
     "gibs.earthdata.nasa.gov": HostPolicy(rate=8.0, burst=40.0, max_conc=6, daily_budget=6000, cache_ttl=3 * 3600.0,
                                           miss_ttl=3600.0, timeout=20.0, max_attempts=2, optional=True, **TILE_HOST),
+    # NOAA IMS 1 km snow cover (snowfield.py, local weather S1, BNE_LOCAL_WEATHER=snowfield): one ~3 MB day file a
+    # day (two after a gap), public domain, no key; a 404 is "not published yet" (the day's file comes ~14 UTC)
+    "noaadata.apps.nsidc.org": HostPolicy(rate=0.2, burst=2.0, max_conc=1, daily_budget=12, daily_hard=24,
+                                          miss_ttl=3 * 3600.0, timeout=60.0, max_attempts=2, optional=True,
+                                          binary=True),
     # 20 variables a request = 2 Open-Meteo calls: 500 requests = 1,000 calls a day, hard
     "api.open-meteo.com": HostPolicy(rate=0.1, burst=2.0, max_conc=1, daily_budget=500, daily_hard=500,
                                      cache_ttl=900.0, miss_ttl=None, max_wait=15.0, timeout=10.0, optional=True,
                                      gzip=True),
+    # live air traffic (airtraffic.py; off by default, the player's own switch): one ask per ~15 s while it is on and
+    # the player is in the world, about a 28 km cell's point (never the exact position); 4-5 a minute for a whole day
+    # is ~6,000, so the hard cap leaves a margin and stops a runaway. adsb.lol first; airplanes.live and adsb.fi
+    # only while it is slow or refusing (the user, 2026-11-27), each with a smaller day. burst 1: a demand request
+    # takes a token with none left over (admission floor), one every 12 s. Answers are not kept (cache_ttl 0)
+    "api.adsb.lol": HostPolicy(rate=1 / 12, burst=1.0, max_conc=1, daily_budget=6000, daily_hard=8000, cache_ttl=0,
+                               miss_ttl=None, max_wait=3.0, timeout=8.0, connect_timeout=4.0, max_attempts=1,
+                               breaker_threshold=3, breaker_window=120.0, breaker_open=120.0, optional=True,
+                               gzip=True),
+    "api.airplanes.live": HostPolicy(rate=1 / 12, burst=1.0, max_conc=1, daily_budget=1500, daily_hard=2000,
+                                     cache_ttl=0, miss_ttl=None, max_wait=3.0, timeout=8.0, connect_timeout=4.0,
+                                     max_attempts=1, breaker_threshold=3, breaker_window=120.0, breaker_open=300.0,
+                                     optional=True, gzip=True),
+    "opendata.adsb.fi": HostPolicy(rate=1 / 12, burst=1.0, max_conc=1, daily_budget=1500, daily_hard=2000,
+                                   cache_ttl=0, miss_ttl=None, max_wait=3.0, timeout=8.0, connect_timeout=4.0,
+                                   max_attempts=1, breaker_threshold=3, breaker_window=120.0, breaker_open=300.0,
+                                   optional=True, gzip=True),
+    # ... and flight routes by airline callsign (its own switch, memory-only: adsbdb's terms forbid copying them into
+    # another database); one lookup every 2 s at most
+    "api.adsbdb.com": HostPolicy(rate=0.5, burst=1.0, max_conc=1, daily_budget=1500, daily_hard=2500, cache_ttl=0,
+                                 miss_ttl=None, max_wait=3.0, timeout=10.0, max_attempts=1, optional=True, gzip=True),
     # the EGM2008 coefficients (74 MB once; gravity.py resumes and checks the SHA-256 itself)
     "downloads.sourceforge.net": HostPolicy(rate=1.0, burst=1.0, max_conc=1, daily_budget=None,
                                             offline_ok=True, miss_ttl=None, max_attempts=1, timeout=30.0, optional=True),
@@ -462,10 +488,17 @@ POLICIES[_LZ_HOST + "#lz"] = replace(POLICIES.get(_LZ_HOST, POLICIES[_CDN_HOST])
 # WMTS »" (a limit exceeded: HTTP 429 for 5 s, retry-after; netfetch honours it and its breaker stays on). The WFS
 # ("ign_wfs" lane: roadz, bdtopo; 30/s published) keeps its own 25/s. BNGE_IGN_RATE: the photo tiles' rate (25: before).
 _IGN_RATE = float(os.environ.get("BNGE_IGN_RATE") or 50.0)
+# The WFS's open data (BD TOPO, Etalab Licence Ouverte 2.0: reuse and copies allowed) may be pre-downloaded for offline
+# play (offline_ok): a saved area in France asked its measured buildings at "predownload" and was refused (PolicyDenied)
+# every time, so their records never came ahead of play and the world phase's French tiles were never kept (GitHub
+# #1573). Within PREDOWNLOAD_SHARE of the lane's day like every other host; the photo tiles' policy is unchanged.
 POLICIES["data.geopf.fr#ign_wfs"] = replace(POLICIES["data.geopf.fr"], rate=25.0, burst=50.0, max_conc=12,
-                                            daily_budget=100000, gzip=True)
+                                            daily_budget=100000, gzip=True, offline_ok=True)
 POLICIES["data.geopf.fr"] = replace(POLICIES["data.geopf.fr"], rate=_IGN_RATE, burst=2.0 * _IGN_RATE,
                                     max_conc=max(12, int(_IGN_RATE / 2)), daily_budget=100000)
+# A saved area's pre-download of Mapterhorn's endpoint (dem.py: only once the regional archives are out): a lane of its
+# own, its own day (PREDOWNLOAD_SHARE of it), so a long route never spends the endpoint's (GitHub #1573 review)
+POLICIES["tiles.mapterhorn.com#predl"] = replace(POLICIES["tiles.mapterhorn.com"], max_conc=8, daily_budget=8000)
 DEFAULT_POLICY = HostPolicy()
 
 # What each source gives the world, and what the player gets while it does not answer (the user, 2026-10-27: "in case
@@ -514,7 +547,12 @@ ROLES = {
     "tecnagamer.github.io": "railway details, US railroad crossing equipment, lane markings and New York's "
                             "building setbacks; estimated meanwhile",
     "gibs.earthdata.nasa.gov": "the clouds seen from space; a clear sky from orbit meanwhile",
+    "noaadata.apps.nsidc.org": "the satellites' snow map (Local snow); the snow from the weather alone meanwhile",
     "api.open-meteo.com": "live weather; the weather stays as it is meanwhile",
+    "api.adsb.lol": "live air traffic; the other aircraft sources stand in",
+    "api.airplanes.live": "live air traffic (a stand-in source)",
+    "opendata.adsb.fi": "live air traffic (a stand-in source)",
+    "api.adsbdb.com": "flight routes of the live air traffic",
     "downloads.sourceforge.net": "the gravity model; standard gravity meanwhile",
     "photon.komoot.io": "the map's address search (the other search sources stand in)",
     "nominatim.openstreetmap.org": "street and address search on Enter",

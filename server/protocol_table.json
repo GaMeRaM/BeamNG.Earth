@@ -70,6 +70,7 @@
     "farPack": {"type": "int", "optional": true, "doc": "far building packs past buildings.PACK_INNER_M (hello.farPack)"},
     "farHz": {"type": "int", "optional": true, "doc": "the horizon ring's tall buildings (bldhz.PROTO)"},
     "turbineGeo": {"type": "int", "optional": true, "doc": "mapped turbine landmarks reuse the geotile tracker, independently of buildings/roads"},
+    "plantGeo": {"type": "int", "optional": true, "doc": "power plant geotiles (plantstream.lua PROTOCOL; only with the Power plants setting on)"},
     "globalFar": {"type": "int", "optional": true, "doc": "... and the far field from level 3 up as global tiles (farfield.lua GLOBAL_FAR: select_global)"},
     "readySet": {"type": "int", "optional": true, "doc": "it takes a built block near its target (follow.preferReady: 'terrain_ready_set')"},
     "userPath": {"type": "str", "optional": true, "doc": "the game's own user folder (FS:getUserPath: Server.check_user_dir, GitHub #770)"},
@@ -250,6 +251,13 @@
    "doc": "BeamMP shared generation (peerwork.py, mpsession.lua): our world server serves our group; the players on our anchor ({id, host, port, code, weight} each). (Commented out 2026-10-27: shared world building is off.) roads (roads.py; additive): the mod removed its roads (switched off and on again): send them again",
    "fields": {}
   },
+  "far_missing": {
+   "doc": "the far_swap adds the mod never had when their group was due (farfield.lua groupReady; additive, 2026-11-28): forgotten as shown, sent again (earthd Connection.far_missing)",
+   "fields": {
+    "anchorId": {"type": "int"},
+    "keys": {"type": ["list", "dict"]}
+   }
+  },
   "world_reset": {
    "doc": "the mod's level started again after another level in the same game: forget what was sent",
    "fields": {}
@@ -288,6 +296,29 @@
     "on": {"type": "bool"}
    }
   },
+  "weather_audio": {
+   "doc": "live weather sounds (liveaudio.lua -> server/liveaudio.py -> native/weathersynth live-serve; additive): the Weather page's Weather sounds ('live' / 'prerecorded') and, while live, what the live synth plays from, every 0.25 s and at once on a change (the server's synth fades out when they stop for 1 s: a hung or closed game). volume / thunderVolume: the game's master x Environment channel volume 0..1 for each (the channel the mod's own rain layers and thunder play on). thunders: [{id, at (UTC s the sound reaches the listener), d m, kind strike / close / mid / far, gain 0..1, seed, final}]: final = false a look-ahead hint the synth renders early (up to 30 s ahead, again when the listener moved its distance by 15 %), final = true the strike as it happened (only these play), play (on a final; absent: true) false when the game plays its file: the synth then only ducks its rain at `at`, the file's crack",
+   "fields": {
+    "mode": {"type": "str"},
+    "rainMmH": {"type": "num"},
+    "windMs": {"type": "num"},
+    "shelter": {"type": "num"},
+    "tunnel": {"type": "bool"},
+    "cabin": {"type": "bool"},
+    "volume": {"type": "num"},
+    "thunderVolume": {"type": "num"},
+    "muted": {"type": "bool"},
+    "duck": {"type": "num"},
+    "t": {"type": "num"},
+    "synthRain": {"type": "bool", "optional": true, "doc": "the synth plays the rain (liveaudio.lua LIVE_RAIN); false (the default since 2026-11-26): the game plays its own rain loops in Live too and the synth only the thunder and its ducks; absent: true"},
+    "thunderSet": {"type": "str", "optional": true, "doc": "the Weather page's Thunder sound: 'generated' (the game plays the method B files; the synth only ducks its rain at each strike's crack) or 'recorded' (the synth's grain-bank renderer)"},
+    "rainSet": {"type": "str", "optional": true, "doc": "the Weather page's Rain sound: 'generated' (the synth's physical rain) or 'recorded' (its texture bank of CC0 rain recordings; the physical rain when the synth has no bank)"},
+    "roofNear": {"type": "num", "optional": true, "doc": "the recorded rain's roof heard from outside near the car, 0..1 (hood / bumper cameras 1, orbit by its distance; inside the car the roof goes through the cabin filter instead)"},
+    "enclosed": {"type": "bool", "optional": true, "doc": "under an enclosed shelter (tunnel, closed bridge, building: muffled A, the outdoor rain filtered; absent: true) or an open one (bridge, overpass: muffled B, the under-bridge takes)"},
+    "rainVol": {"type": "num", "optional": true, "doc": "the mod's own rain volume for its layers (RAIN_GAIN x the rain share, 0..1): the synth's rain plays at the files' level times this (absent: 0.5)"},
+    "thunders": {"type": "list", "optional": true}
+   }
+  },
   "snow_mode": {
    "doc": "winter (BNE_WINTER, snowcover.py; additive): another snow state live, a debug preset or none / real (dev tools and tests; the server answers with 'snow' and textures what is shown again)",
    "fields": {
@@ -323,6 +354,21 @@
     "lat": {"type": "num", "optional": true},
     "lon": {"type": "num", "optional": true},
     "full": {"type": "bool", "optional": true, "doc": "the map's search box"}
+   }
+  },
+  "plants": {
+   "doc": "the world map's power plant layer (settings.uiPlants; powerplants.map_items)",
+   "fields": {
+    "id": {"type": "int"},
+    "lat": {"type": "num"},
+    "lon": {"type": "num"},
+    "r_km": {"type": "num"}
+   }
+  },
+  "plant_geo": {
+   "doc": "the Power plants setting turned on / off in play (core.setPowerPlants)",
+   "fields": {
+    "on": {"type": "bool"}
    }
   },
   "stations": {
@@ -433,6 +479,24 @@
     "buildings": {"type": "bool"},
     "minConfidence": {"type": "num", "optional": true},
     "cachedOnly": {"type": "bool", "doc": "only the cells on disk, a wide radius then allowed (places.py)"}
+   }
+  },
+  "towns": {
+   "doc": "the modding API's towns round a point (api.lua towns; placenames.py labels, the regions on disk only)",
+   "fields": {
+    "id": {"type": "int"},
+    "lat": {"type": "num"},
+    "lon": {"type": "num"},
+    "radius": {"type": "num", "optional": true},
+    "limit": {"type": "num", "optional": true}
+   }
+  },
+  "ground": {
+   "doc": "the modding API's ground heights past the terrain block (api.groundHeight 1.13, ground.lua's 16 m lattice corners; earthd ground: the DEM at a zoom set by each point's distance from the origin; a bad coordinate false for that point only)",
+   "fields": {
+    "id": {"type": "int"},
+    "anchorId": {"type": "int"},
+    "pts": {"type": "list", "doc": "[x, y, ...] in that anchor's frame, at most GROUND_POINTS_MAX points"}
    }
   },
   "map_focus": {
@@ -578,6 +642,13 @@
     "results": {"type": "list"},
     "error": {"type": "str", "optional": true},
     "text": {"type": "str", "optional": true, "doc": "geocode.py"}
+   }
+  },
+  "plants_result": {
+   "fields": {
+    "id": {"type": "int"},
+    "items": {"type": "list"},
+    "error": {"type": "str", "optional": true, "doc": "powerplants.py"}
    }
   },
   "stations_result": {
@@ -751,6 +822,24 @@
     "error": {"type": "str", "optional": true}
    }
   },
+  "ground_result": {
+   "doc": "... the modding API's ground heights: z in the same frame for each point (false: no elevation there; not null, which a JSON array may not keep in place)",
+   "fields": {
+    "id": {"type": "int"},
+    "anchorId": {"type": "int"},
+    "z": {"type": "list"},
+    "error": {"type": "str", "optional": true}
+   }
+  },
+  "towns_result": {
+   "doc": "... the modding API's towns (placenames.labels rows [name, lat, lon, class, population, dist m], the largest first)",
+   "fields": {
+    "id": {"type": "int"},
+    "towns": {"type": "list"},
+    "complete": {"type": "bool"},
+    "error": {"type": "str", "optional": true}
+   }
+  },
   "globe": {
    "fields": {
     "anchorId": {"type": "int"},
@@ -825,6 +914,7 @@
     "farPack": {"type": "int", "optional": true, "doc": "... and the far buildings past PACK_INNER_M as packs (hello.farPack)"},
     "farHz": {"type": "int", "optional": true, "doc": "... and the horizon ring (hello.farHz, BNE_BLDHZ_DIR)"},
     "turbineGeo": {"type": "int", "optional": true, "doc": "mapped turbine geotiles (zoom 15; native stock shapes)"},
+    "plantGeo": {"type": "int", "optional": true, "doc": "power plant geotiles (zoom 11, earthd PLANT_GEO: build_plants_geo)"},
     "globalFar": {"type": "int", "optional": true, "doc": "far levels >= 3 as global tiles (hello.globalFar, --global-far)"},
     "deshadow": {"type": "str", "optional": true, "doc": "--deshadow lambert|full only (the settings page shows it)"},
     "colormatch": {"type": "str", "optional": true, "doc": "--colormatch s2 only (likewise)"},
@@ -833,7 +923,8 @@
     "mapPort": {"type": "int", "optional": true, "doc": "the world map's tile endpoint on 127.0.0.1 (maptiles.py)"},
     "prewarm": {"type": "str", "optional": true, "doc": "the shape listing our shapes' materials (prewarm.py; with map data)"},
     "imageryCredits": {"type": "list", "optional": true, "doc": "the world map's credits for its view: [[credit, w, s, e, n] or [credit]] per imagery source, and the rest (weather, elevation); with imagery on only"},
-    "otherCredits": {"type": "str", "optional": true}
+    "otherCredits": {"type": "str", "optional": true},
+    "wetPacks": {"type": "dict", "optional": true, "doc": "the wet look's terrain packs ready per ground photo size: {size: [paved layers] or \"all\"} (terrainprefill; the mod keeps the others dry until they are; absent: no gate)"}
    }
   },
   "catchup": {
@@ -861,7 +952,9 @@
     "provisional": {"type": "bool", "optional": true, "doc": "2026-10-22: a teleport's ungraded first block"},
     "px": {"type": "num", "nullable": true, "optional": true},
     "py": {"type": "num", "nullable": true, "optional": true, "doc": "the prepare_anchor's spot, echoed"},
-    "fuelShapes": {"type": "list", "optional": true, "doc": "2026-10-23: the region's gas station shapes (--gas-stations)"}
+    "fuelShapes": {"type": "list", "optional": true, "doc": "2026-10-23: the region's gas station shapes (--gas-stations)"},
+    "koppen": {"type": "int", "optional": true, "doc": "2026-11-26: the anchor's Koppen-Geiger class (climate.koppen_at, Beck et al. 1-30, 0 the sea): the trees' leaf cycle (seasonlook.climateFactor); left out when it cannot be read"},
+    "leaf": {"type": "dict", "optional": true, "doc": "2026-11-27: the place's leaf calendar (leafcycle.anchor_leaf, earthfast phenology 648): baretrees.lua gives each deciduous tree its dates by it; sent only with BNE_LEAF_CYCLE on"}
    }
   },
   "anchor_progress": {
@@ -1003,6 +1096,12 @@
     "credit": {"type": "str"}
    }
   },
+  "wet_packs": {
+   "doc": "the wet look's terrain packs now ready (earthd.wet_packs_msg; at a change, or at the next pose when one was missed): terrain.lua setWetReady",
+   "fields": {
+    "ready": {"type": "dict", "doc": "{ground photo size: [paved layers] or \"all\"}"}
+   }
+  },
   "gravity": {
    "doc": "real gravity at the player (gravity.py; additive, protocol 4): |g| in m/s^2 at (lat, lon, h m MSL)",
    "fields": {
@@ -1018,6 +1117,17 @@
    "doc": "winter (BNE_WINTER; additive): the snow state changed live (snow_mode): hello.snow's object again (winterlook.lua)",
    "fields": {
     "snow": {"type": "dict"}
+   }
+  },
+  "audio_state": {
+   "doc": "live weather sounds (server/liveaudio.py; additive): the live synth's state for the Weather page and the mod's fallback, at least every 0.5 s while live: 'live' (latencyMs: the output's latency), 'off' (reason when the live path is missing: no weathersynth binary) or 'failed' (reason: the audio device or the synth stopped). The mod plays its own pre-recorded sounds whenever the last 'live' is over 1.5 s old",
+   "fields": {
+    "state": {"type": "str"},
+    "reason": {"type": "str", "optional": true},
+    "latencyMs": {"type": "num", "optional": true},
+    "thunderSets": {"type": "list", "optional": true, "doc": "the thunder sets the synth plays itself ('recorded': its grain bank, every thunder; 'generated': method B's strikes and closes it has ready, see readyThunders); for any other set the mod plays its own files"},
+    "rainSets": {"type": "list", "optional": true, "doc": "the rain sets the synth can play ('generated_b': its Generated rain is method B's live engine, rainb_live.rs; 'recorded' only when its texture bank loaded)"},
+    "readyThunders": {"type": "list", "optional": true, "doc": "[[id, d m], ...]: the thunders the synth has rendered and waiting (at most 24); the mod lets the synth play a generated strike / close only when its id is listed here with d within 15 % of the strike's (else it plays its file and sends the final with play = false)"}
    }
   },
   "snowstate": {
@@ -1039,7 +1149,8 @@
     "bridges": {"type": "list"},
     "bands": {"type": "list"},
     "lake": {"type": "list"},
-    "credit": {"type": "str"}
+    "credit": {"type": "str"},
+    "look": {"type": "dict", "optional": true, "doc": "winter W3 (snowroad.py, BNE_WINTER; winterroad.lua): per plow class P0..P4 marking (paint shown 0..1), deck (a deck's snow 0..1), banks (bin 0..4), dirt (0..2); walks [state, cover 0..8] by sidewalk slot (main, residential cleared, residential left, unmaintained)"}
    }
   },
   "block_base": {
@@ -1206,6 +1317,24 @@
     "data": {"type": "dict", "optional": true},
     "frame": {"type": "list"},
     "pivot": {"type": "num"}
+   }
+  },
+  "plants_tile": {
+   "doc": "the power plants of a geotile (earthd build_plants_geo; plantstream.lua): plume sources, stand-ins, the generic kit",
+   "fields": {
+    "anchorId": {"type": "int"},
+    "key": {"type": "str"},
+    "path": {"type": "str"},
+    "n": {"type": "int"},
+    "data": {"type": "dict", "optional": true},
+    "frame": {"type": "list"},
+    "pivot": {"type": "num"}
+   }
+  },
+  "plants_drop": {
+   "fields": {
+    "anchorId": {"type": "int"},
+    "key": {"type": "str"}
    }
   },
   "turbines_drop": {

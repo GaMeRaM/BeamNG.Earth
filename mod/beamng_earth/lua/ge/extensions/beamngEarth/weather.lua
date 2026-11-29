@@ -43,7 +43,8 @@
 -- Rain and snow (the level's two Precipitation objects) have ONE owner, precipBlock: shown only in real / preset mode,
 -- with "Show rain and snow" on, outside the 3D map, the big map and missions, below the cloud base; and faded out in
 -- shelter (a road tile's tunnel, arch, parking structure or under-bridge space, or a roof straight above the camera:
--- shelterStep). Rain thickens the fog (rainSigma / snowSigma) and turns its colour grey (fogGrey: the sky's sun
+-- shelterStep). The drops do not collide (doCollision off: thousands of colliding drops cost the 2026-11-26 playtest
+-- its frame rate); the shelter fade keeps them out from under roofs instead. Rain thickens the fog (rainSigma / snowSigma) and turns its colour grey (fogGrey: the sky's sun
 -- term in the lit fog dimmed, applyFogTint). Traffic reads trafficDark / trafficSpeedFactor (headlights, slower).
 -- Console: beamngEarth_weather.setMode('real'|'preset'|'manual')   .setPresetChoice(name)   .status()
 --          .setGravityEnabled(bool)
@@ -149,6 +150,7 @@ M.FLAKE_WET_C, M.FLAKE_DRY_C = -1, -8
 -- SHELTER_S while anything falls: a road tile's roofed space or under-bridge box (ambience.shelterAt), or the SHELTER_RAYS
 -- straight up from the camera (and SHELTER_SIDE_M to either side of it) all hitting within SHELTER_RAY_M.
 M.SHELTER_S, M.SHELTER_RAY_M, M.SHELTER_SIDE_M = 0.25, 60, 3
+M.SHELTER_WALL_M = 10   -- a roof with walls this close to both sides of the view is enclosed
 M.SHELTER_FADE_OUT_S, M.SHELTER_FADE_IN_S = 0.5, 1.0
 M.PRECIP_S = 0.25          -- the drops' share written at 4 Hz while anything falls (the fades)
 M.TRAFFIC_S = 1.0          -- traffic's headlights looked at this often
@@ -186,6 +188,9 @@ M.LIGHTNING = true         -- the settings' "Lightning and thunder"
 M.STREAKS = false          -- the settings' "Rain streaks" (rainstreaks.lua): off by default (real rain hardly shows as streaks by day:
                            -- the reference photos, ~/bnge-tests/weather/b/refs; one shell costs ~1.5 ms a frame on the Deck)
 M.WET_LOOK = true          -- the settings' "Wet look" (wetlook.lua)
+M.WET_GRIP = true          -- the settings' "Wet roads": the grip follows the weather shown, aquaplaning in its water
+                           -- (wetlook.lua -> winter.lua setShown; aquaplane.lua)
+M.PUDDLE_LOOK = false      -- the settings' "New puddle look" (the puddle plan R1: wetlook.lua M.v2, wetstate.lua)
 M.GRAVITY_ENABLED = true
 M.GRAVITY_EPS = 1e-4       -- m/s^2; ~30 m of climb (setGravity queues Lua into every vehicle)
 M.GRAVITY_CHECK_S = 1
@@ -346,6 +351,7 @@ end
 -- rain), none in a message scaled below THUNDER_MIN_K (scaleMsg's noThunder).
 M.THUNDER_MIN_K = 0.25
 local storm = require('beamngEarth/storm')
+local trafficwind = require('beamngEarth/trafficwind')   -- (the game's simple_traffic cars take more of the same wind)
 function M.thunderOf(msg)
   if type(msg) ~= 'table' or msg.noThunder then return 0 end
   return storm.thunderClass(msg)
@@ -481,6 +487,7 @@ function M.targets(msg, limitM)
   local tempC = tonumber(msg.slTempC) or 15
   return {
     coverage = M.coverageFor(deck),
+    deck = deck,
     sunDim = M.sunDimFor(deck),
     cirrusCoverage = cc, cirrusDensity = cd,
     cloudAboveKm = clamp((tonumber(msg.baseAglM) or 1800) / 1000, M.CLOUD_ABOVE_MIN_KM, M.CLOUD_ABOVE_MAX_KM),
@@ -668,7 +675,9 @@ end
 -- more than an odd weather; nil when it is not a table. No place, time zone or anything else is kept.
 local NUM_FIELDS = { code = { 0, 99 }, visM = { 0, 1e6 }, rainMmH = { 0, 500 }, snowCmH = { 0, 100 },
   hailCmH = { 0, 100 }, slTempC = { -90, 60 }, tempC = { -90, 60 }, baseAglM = { 0, 20000 }, capeJkg = { 0, 10000 },
-  lpi = { 0, 1000 } }
+  lpi = { 0, 1000 }, et0Umh = { 0, 5000 } }
+-- (the new puddle look's wet state on the weather host: wetstate.lua's snapshot, integers in these ranges)
+local WET_FIELDS = { t = { 0, 2 ^ 40 }, w = { 0, 1000 }, i = { 0, 500000 }, h = { 0, 1800000 } }
 local function inRange(v, r)
   v = tonumber(v)
   if not v or v ~= v then return nil end
@@ -689,6 +698,14 @@ function M.sanitizeMsg(t)
     end
   end
   m.fog = t.fog == true or nil
+  if type(t.wet) == 'table' and tonumber(t.wet.t) then
+    local w = {}
+    for k, r in pairs(WET_FIELDS) do
+      local v = inRange(t.wet[k], r)
+      w[k] = v and math.floor(v) or r[1]
+    end
+    m.wet = w
+  end
   return m
 end
 
@@ -986,7 +1003,8 @@ end
 -- shader (shaders/beamngEarth/precipNearV.hlsl: the stock one plus a fade from 2.5 m to 0.8 m from the camera, so a
 -- drop passing the lens is no blob) as a ShaderData of our own, named in both datablocks, the objects made again.
 -- Once per level, at the first drops.
-M.NEAR_FADE = false
+M.NEAR_FADE = true         -- (on since phase C: it draws on DX11 and Vulkan, broker shots wc1 / wc2, and with the 0.14 drops the
+                           -- nearest ones no longer read as white flakes)
 M.NEAR_SHADER = 'bngEarthPrecipNearShader'
 local function setupNearFade(o)
   if not M.NEAR_FADE or S.nearFade ~= nil then return end
@@ -1022,6 +1040,17 @@ local function drivePrecip(name, pct, pool, flake)
   if pct < M.PRECIP_NONE then pct = 0 end
   local st = S.precip[name]
   if pct > 0 and flake then applyFlakes(o, flake, st) end
+  if pct > 0 and not st.noCollision then
+    -- (no drop collision, once per level: the level file says so, but a level saved by an editor or an older install
+    -- may not. Thousands of colliding drops each cast rays every fall, the 2026-11-26 playtest's lost frame rate; the
+    -- shelter fade hides the rain under roofs instead)
+    st.noCollision = true
+    local okc, dc = pcall(function() return o:getField('doCollision', 0) end)
+    if okc and (dc == '1' or dc == 'true') then
+      o:setField('doCollision', 0, '0')
+      st.pool = nil         -- (made again below, with the pool)
+    end
+  end
   if pct > 0 and st.pool ~= pool then
     o.numDrops = pool
     o:setField('numDrops', 0, tostring(pool))
@@ -1078,7 +1107,14 @@ local function shelterCheck()
     local d = castRayStatic(vec3(p.x + rx * s, p.y + ry * s, p.z + 0.2), up, M.SHELTER_RAY_M)
     if not (d and d < M.SHELTER_RAY_M) then return false, nil end
   end
-  return true, 'roof'
+  -- walls to both sides (a building, a closed bridge): 'roof_enclosed', else an open roof (an overpass, an awning);
+  -- the rain sound picks its muffled loop by it (ambience.openShelter)
+  local walls = 0
+  for _, sgn in ipairs({ -1, 1 }) do
+    local d = castRayStatic(vec3(p.x, p.y, p.z + 0.5), vec3(rx * sgn, ry * sgn, 0), M.SHELTER_WALL_M)
+    if d and d < M.SHELTER_WALL_M then walls = walls + 1 end
+  end
+  return true, walls == 2 and 'roof_enclosed' or 'roof'
 end
 
 -- The one owner of the rain and snow objects (every PRECIP_S while they fall or are shown, dt: the time since): what
@@ -1095,7 +1131,10 @@ local function ownPrecip(e, dt)
   if block then rain, snow = 0, 0 end
   M.rainNow = rain                          -- (its sound: ambience.lua; api.weather)
   M.rainMmHNow = (not block and c and tonumber(c.rainMmH)) or 0   -- (the rain sound's layers)
+  M.windMsNow = c and tonumber(c.windMs) or 0  -- (the live weather sounds' gusts: liveaudio.lua)
   M.snowNow = snow
+  -- (hail falls through the snow object: its share, for the hail sound, ambience.lua)
+  M.hailNow = (c and c.flake == 'hail' and not block) and snow or 0
   local falling = rain >= M.PRECIP_NONE or snow >= M.PRECIP_NONE
   local r, sn = S.precip[M.RAIN_NAME], S.precip[M.SNOW_NAME]
   if not falling and r.hidden == true and sn.hidden == true then        -- (dry and hidden: nothing to do)
@@ -1109,6 +1148,7 @@ local function ownPrecip(e, dt)
     S.sheltered, S.shelterWhy, S.shelter = false, nil, 1
   end
   M.shelter = S.shelter
+  M.shelterWhy = S.shelterWhy   -- (the kind: 'tunnel', 'bridge', 'arch', 'parking', 'roof', 'roof_enclosed'; ambience)
   local vis = choice.visibility
   drivePrecip(M.RAIN_NAME, rain * S.shelter, M.poolFor(M.RAIN_POOL, vis))
   drivePrecip(M.SNOW_NAME, snow * S.shelter, M.poolFor(M.SNOW_POOL, vis), c and c.flake)
@@ -1201,8 +1241,10 @@ M._restoreExposure = function() restoreExposure() end -- tests
 -- 0.2) turned the orange sky and fog a pale grey (water droplets scatter all colours alike), x15 hardly, x50 partly.
 -- Not over the 3D map nor high above the ground (applyFogTint's share: the same fade as the fog's).
 M.FOG_TINT = {
-  { field = 'atmoMieScattering', kind = 'mul', k = 150 },
-  { field = 'atmoMieExtinction', kind = 'mul', k = 150 },
+  -- (phase C: the haze absorbs more than it scatters, extinction x120 over scattering x20: a darker, slate-grey veil and
+  -- sky, as the storm photos show, where scattering x150 made a bright milky one; broker wc4)
+  { field = 'atmoMieScattering', kind = 'mul', k = 20 },
+  { field = 'atmoMieExtinction', kind = 'mul', k = 120 },
   { field = 'atmoMiePhaseG', kind = 'number', value = 0.2 },
 }
 M.TINT_EPS, M.TINT_ON = 0.05, 0.02
@@ -1253,13 +1295,16 @@ local function valuesDiffer(a, b)
   return tostring(a) ~= tostring(b)
 end
 
-local function restoreFogTint()
-  local t = S.tint
+-- The tint levers (FOG_TINT on the sky) on an object: moved towards their storm
+-- values by g, the object's own values kept as the base (someone else's later value becomes the base), put back when g
+-- is 0 again (only fields still holding ours). key: the state's slot (S.tint).
+local function untint(getObj, levers, key)
+  local t = S[key]
   if not t then return end
-  local o = sunObject()
+  local o = getObj()
   if o then
     local changed = false
-    for _, lv in ipairs(M.FOG_TINT) do
+    for _, lv in ipairs(levers) do
       local base, ours = t.base[lv.field], t.applied[lv.field]
       if base ~= nil and ours ~= nil and not valuesDiffer(o:getField(lv.field, 0), ours) then
         o:setField(lv.field, 0, base)
@@ -1268,25 +1313,24 @@ local function restoreFogTint()
     end
     if changed then o:postApply() end
   end
-  S.tint = nil
+  S[key] = nil
 end
-M._restoreFogTint = function() restoreFogTint() end -- tests
 
-local function applyFogTint(g)
+local function tint(getObj, levers, key, g)
   if g < M.TINT_EPS then
-    if S.tint then restoreFogTint() end
+    if S[key] then untint(getObj, levers, key) end
     return
   end
-  local o = sunObject()
+  local o = getObj()
   if not o then return end
-  local t = S.tint
+  local t = S[key]
   if not t then
     t = { base = {}, applied = {} }
-    for _, lv in ipairs(M.FOG_TINT) do t.base[lv.field] = o:getField(lv.field, 0) end
-    S.tint = t
+    for _, lv in ipairs(levers) do t.base[lv.field] = o:getField(lv.field, 0) end
+    S[key] = t
   end
   local changed = false
-  for _, lv in ipairs(M.FOG_TINT) do
+  for _, lv in ipairs(levers) do
     local have = o:getField(lv.field, 0)
     if t.base[lv.field] == nil or (t.applied[lv.field] ~= nil and valuesDiffer(have, t.applied[lv.field])) then
       t.base[lv.field] = have          -- (someone else set it since, or unread before: their value is the base)
@@ -1300,6 +1344,11 @@ local function applyFogTint(g)
   end
   if changed then o:postApply() end
 end
+
+local function restoreFogTint() untint(sunObject, M.FOG_TINT, 'tint') end
+M._restoreFogTint = function() restoreFogTint() end -- tests
+local function applyFogTint(g) tint(sunObject, M.FOG_TINT, 'tint', g) end
+
 
 -- The camera's height over the ground under the player (nil without one): what the fog and clouds go by.
 local function cameraOverGround()
@@ -1438,8 +1487,16 @@ local function applyWind(e, dt)
   local x, y = 0, 0
   if l > 1e-3 then x, y = speed * dx / l, speed * dy / l end
   local have = e.getGroundWind and e.getGroundWind()
-  if have and have.x and math.abs(have.x - x) < M.WIND_EPS_MS and math.abs(have.y - y) < M.WIND_EPS_MS then return end
-  if envCall(e.setGroundWind, x, y, 0) then S.windSent = { x = x, y = y } end
+  if have and have.x and math.abs(have.x - x) < M.WIND_EPS_MS and math.abs(have.y - y) < M.WIND_EPS_MS then
+    trafficwind.ensure(x, y)       -- (no write: only if the traffic does not hold this wind yet)
+    return
+  end
+  if envCall(e.setGroundWind, x, y, 0) then
+    S.windSent = { x = x, y = y }
+    -- (the game's simple_traffic cars take far more of the same wind than the cars they imitate: trafficwind.lua hands
+    -- them a scaled one right after, only to those cars)
+    trafficwind.refresh(x, y)
+  end
 end
 
 local function applyGravity(e)
@@ -1474,6 +1531,7 @@ local function hidePrecip()
   for name in pairs(S.precip) do pcall(drivePrecip, name, 0, 0) end
   M.rainNow = 0
   M.snowNow = 0
+  M.hailNow = 0
   S.shelter, M.shelter = 1, 1
   pcall(restoreSun)
   pcall(restoreExposure)
@@ -1565,6 +1623,41 @@ end
 -- map), the wet look (wetlook.lua: the rain shown, or W1's road state).
 local streaks = require('beamngEarth/rainstreaks')
 local wetlook = require('beamngEarth/wetlook')
+local aquaplane = require('beamngEarth/aquaplane')
+-- The weather shown as wetlook's drying needs it (called only while a wet surface dries): air temperature, wind, the
+-- cloud deck, the sun's height (sky.lua).
+local function dryEnv()
+  local c = S.cur or {}
+  local sk = sky()
+  local ok, st = pcall(function() return sk and sk.status and sk.status() end)
+  return { tempC = c.tempC, windMs = c.windMs, deck = c.deck, sunElev = ok and type(st) == 'table' and st.sunElev or nil }
+end
+
+-- The new puddle look's inputs (wetlook.lua calls it at its checks only, wetstate.sync): the message shown, where it
+-- comes from (src 'real': this player's real weather with the server's history and place; 'preset': a preset, key its
+-- name and intensity (or the server's); 'host': BeamMP 'real-host' on a player who is not the host, with the host's
+-- snapshot) and the air shown (tC). nil with nothing shown.
+local function wetInputs()
+  local m = shownMsgOf()
+  if not m then return nil end
+  local ctx = { msg = m, tC = tonumber(m.tempC) or tonumber(m.slTempC) }
+  if preset and preset.preset ~= 'real-host' then
+    ctx.src, ctx.key = 'preset', 'server:' .. tostring(preset.preset)
+  elseif preset and not serverHost then
+    ctx.src, ctx.snap = 'host', type(hostMsg) == 'table' and hostMsg.wet or nil
+  elseif not preset and mode == 'preset' then
+    ctx.src, ctx.key = 'preset', tostring(choice.preset) .. '@' .. tostring(choice.intensity)
+  else                       -- (this player's real weather; on the 'real-host' host, the one it relays)
+    ctx.src = 'real'
+    local real = lastMsg or {}
+    -- (the history only while the real rain is shown: not left out, not at intensity 0)
+    -- (the 'real-host' host shows its real message as it is: always)
+    if preset or (choice.parts.precip ~= false and (choice.intensity or 1) > 0) then ctx.hist = real.hist end
+    ctx.lat, ctx.lon = tonumber(real.lat), tonumber(real.lon)
+  end
+  return ctx
+end
+M._wetInputs = wetInputs     -- (tests)
 local function phaseB(e, dt)
   local rain = (M.rainNow or 0) * (S.shelter or 1)
   if (M.STREAKS and rain > 0) or streaks.shown() then
@@ -1585,10 +1678,30 @@ local function phaseB(e, dt)
     if not ok then log('W', 'beamngEarth', 'weather storm: ' .. tostring(on)) end
   end
   local wetOn = M.WET_LOOK and mode ~= 'manual' and not S.mission
-  if wetOn or S.wetActive then
-    local ok, on = pcall(wetlook.update, dt, S.cur and S.cur.rainMmH or 0, wetOn)
+  local gripOn = M.WET_GRIP and mode ~= 'manual' and not S.mission
+  local rainMmH = S.cur and S.cur.rainMmH or 0
+  if M.PUDDLE_LOOK ~= wetlook.v2 then pcall(wetlook.setV2, M.PUDDLE_LOOK) end
+  aquaplane.coverCheck = M.PUDDLE_LOOK
+  if wetOn or gripOn or S.wetActive then
+    local ok, on = pcall(wetlook.update, dt, rainMmH, wetOn, gripOn, wetlook.v2 and wetInputs or nil, dryEnv)
     S.wetActive = ok and on or false
     if not ok then log('W', 'beamngEarth', 'weather wet look: ' .. tostring(on)) end
+    -- BeamMP 'real-host' on the host: a new seed of its wet state (a teleport, the first history) goes to the others at
+    -- once, not with the next real message in 10 min
+    if wetlook.v2 and serverHost and lastMsg then
+      local wsm = package.loaded['beamngEarth/wetstate']
+      if wsm and wsm.seeds ~= S.wetSeedsSent then
+        S.wetSeedsSent = wsm.seeds
+        local mp = rawget(_G, 'beamngEarth_mpsession')
+        if mp and mp.sendHostWeather then pcall(mp.sendHostWeather, lastMsg) end
+      end
+    end
+  end
+  -- aquaplaning (the player's car over the puddles shown or the rain's film): only while there is water or it has sent
+  if (gripOn and (rainMmH > 0 or wetlook.puddleRefShown() < 255)) or S.aquaActive then
+    local ok, on = pcall(aquaplane.update, dt, wetlook.puddleRefShown(), rainMmH, gripOn)
+    S.aquaActive = ok and on or false
+    if not ok then log('W', 'beamngEarth', 'weather aquaplane: ' .. tostring(on)) end
   end
 end
 M._phaseB = function(e, dt) phaseB(e, dt) end    -- (tests)
@@ -1691,9 +1804,33 @@ function M.gravityLine()
   return (S.gravity and string.format('%.5f m/s2', S.gravity) or 'not set yet') .. ', ' .. src
 end
 
+-- environment.lua pushes the plain ground wind to EVERY car at any spawn / reset: all simple_traffic cars get ours again
+-- next frame (trafficwind.lua marks it; nothing happens without a wind of ours or without such a car).
+-- Still ours? the weather owns the wind while it writes it: not in manual, a mission, the quiet after someone's change,
+-- and only while the engine's wind is the one we wrote.
+local function windOwned(x, y)
+  local e = env()
+  local have = e and e.getGroundWind and e.getGroundWind()
+  if not (have and have.x) then return false end
+  local ok = mode ~= 'manual' and not S.mission and S.inOurLevel and S.clock >= S.quietUntil
+    and math.abs(have.x - x) < M.WIND_EPS_MS and math.abs(have.y - y) < M.WIND_EPS_MS
+  return ok, have.x, have.y
+end
+
+-- the plain ground wind back to the traffic and the wind forgotten (Off, a mission)
+local function releaseTrafficWind()
+  local e = env()
+  local have = e and e.getGroundWind and e.getGroundWind()
+  trafficwind.release(have and have.x, have and have.y)
+end
+function M.onVehicleSpawned(id) trafficwind.onVehicleSpawned(id) end
+function M.onVehicleResetted(id) trafficwind.onVehicleResetted(id) end
+function M.onVehicleDestroyed(id) trafficwind.onVehicleDestroyed(id) end
+
 function M.onUpdate(dtReal)
   dtReal = dtReal or 0
   S.clock = S.clock + dtReal
+  trafficwind.update(windOwned)
   if S.dirtyFrames > 0 then
     S.dirtyFrames = S.dirtyFrames - 1
     if S.dirtyFrames == 0 then
@@ -1723,6 +1860,11 @@ function M.onEnvironmentChanged(changes)
   local keys = M.changedKeys(changes, env(), { groundWind = S.windSent })
   if #keys == 0 then return end
   S.quietUntil = S.clock + M.USER_QUIET_S
+  -- (someone else sets the wind: theirs reaches every car, ours is not replayed over it: forget. Any other change
+  -- pauses the weather with no wind broadcast to follow: the plain wind back to the traffic first)
+  local windKey = false
+  for _, k in ipairs(keys) do if k == 'groundWind' then windKey = true end end
+  if windKey then trafficwind.forget() else pcall(releaseTrafficWind) end
   if not S.pending then
     local vals = {}         -- (what and who, for the log: GitHub #418)
     for _, k in ipairs(keys) do vals[#vals + 1] = k .. '=' .. tostring(changes[k]) end
@@ -1733,10 +1875,11 @@ end
 function M.onAnyMissionChanged(state)
   if state == 'started' then
     S.mission = true
+    pcall(releaseTrafficWind)
     pcall(restoreSun)
     pcall(restoreExposure)
     pcall(restoreFogTint)
-    if S.pending then -- the mission's own setup, just before 'started': no switch
+      if S.pending then -- the mission's own setup, just before 'started': no switch
       S.pending = nil
       local sk = sky()
       if sk and sk.setCloudFollow then sk.setCloudFollow(true) end
@@ -1756,8 +1899,14 @@ function M.onDeactivateBigMapCallback()
   S.cur = nil -- from the values it put back
 end
 
+-- core.lua's teleport (a new place's weather): the wet look's memory of the old place's rain goes
+function M.onTeleport()
+  trafficwind.mark()
+  pcall(wetlook.onTeleport)
+end
+
 local function onLevel()
-  pcall(storm.reset); pcall(streaks.reset); pcall(wetlook.reset)
+  pcall(storm.reset); pcall(streaks.reset); pcall(wetlook.reset); pcall(aquaplane.reset)
   resetState()
   S.inOurLevel = getCurrentLevelIdentifier and getCurrentLevelIdentifier() == M.LEVEL_ID
   local sk = sky()
@@ -1766,7 +1915,7 @@ end
 M.onClientStartMission = onLevel
 function M.onClientEndMission()
   pcall(wxtraffic.reset)
-  pcall(storm.reset); pcall(streaks.reset); pcall(wetlook.reset)
+  pcall(storm.reset); pcall(streaks.reset); pcall(wetlook.reset); pcall(aquaplane.reset)
   resetState()
 end
 -- A Lua reload mid-level: settings.lua loads (and applies) before this extension, and no level
@@ -1802,6 +1951,7 @@ function M.setMode(m)
   else
     hidePrecip()
     S.traffic = nil
+    pcall(releaseTrafficWind)
   end
   return 'weather mode: ' .. mode
 end
@@ -1830,6 +1980,8 @@ function M.setStormLight(on) M.STORM_LIGHT = on and true or false end
 function M.setLightning(on) M.LIGHTNING = on and true or false end
 function M.setStreaks(on) M.STREAKS = on and true or false end
 function M.setWetLook(on) M.WET_LOOK = on and true or false end
+function M.setWetGrip(on) M.WET_GRIP = on and true or false end
+function M.setPuddleLook(on) M.PUDDLE_LOOK = on and true or false end
 function M.setRainVisibility(v) choice.visibility = clamp(tonumber(v) or M.RAIN_VISIBILITY, 0.25, 3) end
 -- the parts of the real weather kept (clouds, fog, wind, precip; false: as on a clear day)
 function M.setRealPart(part, on)
@@ -1854,7 +2006,7 @@ function M.loadChoices(get)
   if g('rainVisibility') ~= nil then choice.visibility = clamp(tonumber(g('rainVisibility')) or M.RAIN_VISIBILITY, 0.25, 3) end
   if g('fogLimit') ~= nil then choice.fogLimitM = math.max(0, tonumber(g('fogLimit')) or 0) end
   for key, f in pairs({ weatherStormLight = 'STORM_LIGHT', weatherLightning = 'LIGHTNING', weatherStreaks = 'STREAKS',
-      weatherWetLook = 'WET_LOOK' }) do
+      weatherWetLook = 'WET_LOOK', weatherWetGrip = 'WET_GRIP', weatherPuddleLook = 'PUDDLE_LOOK' }) do
     if g(key) ~= nil then M[f] = g(key) ~= false end
   end
   for part, key in pairs({ clouds = 'realClouds', fog = 'realFog', wind = 'realWind', precip = 'realPrecip' }) do
@@ -2012,7 +2164,9 @@ function M.status()
     precip = M.precipState(),
     phaseB = { stormLight = M.STORM_LIGHT, exposure = S.ev, gloom = S.cur and S.cur.gloom, thunder = S.tgt and S.tgt.thunder,
       storm = storm.status(), streaks = streaks.shown(), wet = { level = wetlook.level(), wetness = wetlook.wetness(),
-      source = wetlook.source, writes = wetlook.writes } },
+      source = wetlook.source, writes = wetlook.writes, grip = wetlook.grip(), film = aquaplane.film(),
+      aquaSends = aquaplane.sends, puddleLook = wetlook.v2,
+      wetstate = wetlook.v2 and package.loaded['beamngEarth/wetstate'] and package.loaded['beamngEarth/wetstate'].debugLine() or nil } },
     traffic = S.traffic, lights = S.lightsWant, lightsWrap = wxtraffic.installed, tint = S.tint,
     msg = lastMsg, shown = shownMsgOf(), target = S.tgt, current = S.cur, line = M.statusLine() })
 end

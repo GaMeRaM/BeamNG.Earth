@@ -938,7 +938,19 @@ class SlotPool:
         self.workers = max(1, int(n))
         self.cls, self.low_cls = int(cls), int(low_cls)
         self.slots = [RespawningPool(name, 1, *args, **kwargs) for _ in range(self.workers)]
-        self.lane = sched.lane(lane or name, self.workers, adaptive, False)    # (no urgent slot: no spare process)
+        # sched None (the v2 host off): the jobs in order of their submits, submit_low's after every other one waiting
+        # (RespawningPool's own order), one thread a slot taking the next; a slot is one process, so the memory
+        # watchdog replaces the processes one at a time, never a pool's whole backlog behind them (memwatch.py)
+        self.lane = sched.lane(lane or name, self.workers, adaptive, False) if sched is not None else None
+        self._queue = (collections.deque(), collections.deque())       # (normal, low)
+        self._queue_cv = threading.Condition()
+        self._closing = False       # (shutdown: no new jobs; the loops end once the queue is empty)
+        self._loops = []
+        if sched is None:
+            for i in range(self.workers):
+                t = threading.Thread(target=self._local_loop, daemon=True, name=f"{name}-slot{i}")
+                t.start()
+                self._loops.append(t)
         self._free = collections.deque(range(self.workers))
         self._free_cv = threading.Condition()
         self._count_lock = threading.Lock()
@@ -958,6 +970,16 @@ class SlotPool:
     def submit(self, fn, *args, **kwargs):
         return self._submit(fn, args, kwargs, None, False)
 
+    def submit_cancellable(self, fn, *args, **kwargs):
+        import workcancel
+        request = workcancel.current()
+        if not isinstance(request, workcancel.Request):
+            return self.submit(fn, *args, **kwargs)
+        request.checkpoint()
+        fut = self._submit(fn, args, kwargs, None, False, request)
+        request.bind(fut.cancel)
+        return fut
+
     def submit_low(self, fn, *args, **kwargs):
         return self._submit(fn, args, kwargs, None, True)
 
@@ -965,13 +987,27 @@ class SlotPool:
         """submit_low with fn's arguments made when it starts (make_args() -> (args, kwargs))."""
         return self._submit(fn, (), {}, make_args, True)
 
-    def _submit(self, fn, args, kwargs, make_args, low):
+    def _submit(self, fn, args, kwargs, make_args, low, request=None):
+        if self.sched is None:
+            fut = concurrent.futures.Future()
+            where = []
+            self._where[fut] = where
+            with self._queue_cv:
+                if self._closing:           # (as an executor after its shutdown; before the count and the future's use)
+                    self._where.pop(fut, None)
+                    raise RuntimeError("cannot schedule new futures after shutdown")
+                with self._count_lock:
+                    self.inflight += 1
+                fut.add_done_callback(self._done)
+                self._queue[1 if low else 0].append((fut, fn, args, kwargs, make_args, where, request))
+                self._queue_cv.notify()
+            return fut
         import fast
         cls, place = fast._ef.sched_classify(fn, args, self.low_cls if low else self.cls)
         if low:
             cls = max(cls, self.low_cls)
         where = []
-        fut = self.sched.submit(self.lane, cls, None, place, None, self._run, fn, args, kwargs, make_args, where)
+        fut = self.sched.submit(self.lane, cls, None, place, None, self._run, fn, args, kwargs, make_args, where, request)
         self._where[fut] = where
         with self._count_lock:
             self.inflight += 1
@@ -981,6 +1017,22 @@ class SlotPool:
     def _done(self, _fut):
         with self._count_lock:
             self.inflight = max(0, self.inflight - 1)
+
+    def _local_loop(self):
+        """(sched None) one slot's worth of jobs: the next waiting one run in a free process, its result to its future."""
+        while True:
+            with self._queue_cv:
+                while not (self._queue[0] or self._queue[1]):
+                    if self._closing:       # (shut down and nothing left: the slots are shut after every loop ends)
+                        return
+                    self._queue_cv.wait()
+                fut, fn, args, kwargs, make_args, where, request = (self._queue[0] or self._queue[1]).popleft()
+            if not fut.set_running_or_notify_cancel():
+                continue                    # (cancelled while it waited: result_running's abandon)
+            try:
+                fut.set_result(self._run(fn, args, kwargs, make_args, where, request))
+            except BaseException as e:      # (the job's own exception, or the slot's: the caller's)
+                fut.set_exception(e)
 
     def _take(self):
         with self._free_cv:
@@ -993,7 +1045,7 @@ class SlotPool:
             self._free.append(i)
             self._free_cv.notify()
 
-    def _run(self, fn, args, kwargs, make_args, where):
+    def _run(self, fn, args, kwargs, make_args, where, request=None):
         """(a scheduler thread holding one of the lane's slots) the job in a free process, waited for."""
         if make_args is not None:
             args, kwargs = make_args()
@@ -1001,7 +1053,14 @@ class SlotPool:
         where.append(i)
         try:
             slot = self.slots[i]
-            fut = slot.submit(fn, *args, **kwargs)
+            if request is None:
+                fut = slot.submit(fn, *args, **kwargs)
+            else:
+                import workcancel
+                with workcancel.scope(request):
+                    fut = slot.submit_cancellable(fn, *args, **kwargs)
+            if self.sched is None:          # (no place to leave: the job's own result, waited for)
+                return fut.result()
             while True:
                 try:
                     return fut.result(timeout=SLOT_POLL_S)
@@ -1060,8 +1119,32 @@ class SlotPool:
         return [pid for p in self.slots for pid in p._pids()]
 
     def shutdown(self, wait=True, *, cancel_futures=False):
-        for p in self.slots:
-            p.shutdown(wait=wait, cancel_futures=cancel_futures)
+        """As an executor's: no new jobs; the queued ones run (cancel_futures: cancelled), then the slots' processes are
+        shut. sched None: the loops stop taking jobs once the queue is empty and the slots are shut only after every
+        loop has ended (a job a loop had just taken was handed to a closed slot: RuntimeError, Gemini on 01df0d0f);
+        wait False returns at once, the rest done by a thread of its own."""
+        if self.sched is not None:
+            for p in self.slots:
+                p.shutdown(wait=wait, cancel_futures=cancel_futures)
+            return
+        with self._queue_cv:
+            self._closing = True
+            if cancel_futures:
+                for q in self._queue:
+                    while q:
+                        q.popleft()[0].cancel()
+            self._queue_cv.notify_all()
+
+        def finish():
+            for t in self._loops:
+                if t is not threading.current_thread():
+                    t.join()
+            for p in self.slots:
+                p.shutdown(wait=True)
+        if wait:
+            finish()
+        else:
+            threading.Thread(target=finish, daemon=True, name=f"{self.name}-shutdown").start()
 
 
 def members(pool):

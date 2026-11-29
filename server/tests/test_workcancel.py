@@ -127,6 +127,27 @@ class RotatingCancellationTest(ProcessCancellationTest):
         self.assertGreaterEqual(self.pool.rotations, 2)
 
 
+class SlotCancellationTest(unittest.TestCase):
+    def test_running_owned_job_releases_slot_without_replacing_process(self):
+        pool = pools.SlotPool(None, "owned slot test", 1, cancellable=True,
+                              mp_context=multiprocessing.get_context("spawn"))
+        self.addCleanup(pool.shutdown, cancel_futures=True)
+        request = workcancel.Request()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "started"
+            with workcancel.scope(request):
+                future = pool.submit_cancellable(until_cancelled, str(path))
+            deadline = time.monotonic() + 10
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(path.exists())
+            pid = int(path.read_text())
+            request.cancel()
+            with self.assertRaises(workcancel.WorkCancelled):
+                future.result(timeout=5)
+            self.assertEqual(pool.submit(os.getpid).result(timeout=5), pid)
+
+
 class SharedPlanCancellationTest(unittest.TestCase):
     def test_ready_check_cancel_releases_a_just_acquired_real_claim(self):
         import plancache

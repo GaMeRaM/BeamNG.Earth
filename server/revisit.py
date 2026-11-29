@@ -390,6 +390,7 @@ def all_source_id(here):
 NOT_SWITCHES = ("BNE_REVISIT", "BNE_REVISIT_MB", "BNE_REVISIT_SKIP", "BNE_ROADS_SEND_M", "BNE_ROADS_DROP_M",
                 "BNE_ROADS_LEAD_S", "BNE_ROADS_LEAD_M", "BNE_NETSTATS_PROC", "BNE_LIDAR_GAPS_WAIT",
                 "BNE_TELEMETRY",
+                "BNE_PHOTO_SURFACE",        # (retired 2026-11-26: a player's old setting is ignored, the default's keys)
                 "BNE_ROADSHAPE_DEBUG",      # (v2 P2a's fork records written beside the build: nothing built reads them)
                 "BNE_ROADSURF_V3_DEBUG",    # (v3 S1's lane graphs written beside the build: nothing built reads them)
                 # (which process makes a cell's plans and road stage: the same plans, earthd.Server.plan_first,
@@ -409,7 +410,14 @@ NOT_SWITCHES = ("BNE_REVISIT", "BNE_REVISIT_MB", "BNE_REVISIT_SKIP", "BNE_ROADS_
                 # in the keys of the items it changes, the far tiles' textures and the blocks' base photos, as
                 # snowcover.key_parts: a spec's hash of the band tables, the packs and the look's version, nothing
                 # where no snow can lie. Anything else snow comes to change must carry its own spec part, snowcover.py)
-                "BNE_WINTER", "BNE_SNOW", "BNE_WET_ROADS")
+                "BNE_WINTER", "BNE_SNOW", "BNE_WET_ROADS",
+                # (the trees' leaf cycle, leafcycle.py: a field of the anchor's message only, the mod's trees by it)
+                "BNE_LEAF_CYCLE",
+                # (the live air traffic's test switch, airtraffic.TEST_ON: a hello flag for the mod, nothing built)
+                "BNE_AIRTRAFFIC_TEST",
+                # (local weather, snowfield.py and the later parts: live weather only; S1's snow photos are keyed by
+                # their tables as W2's, snowcover.key_parts with the S1 tables' own marker)
+                "BNE_LOCAL_WEATHER")
 
 
 # BNGE_* settings that change what is built (the road revamp's R1 audit, 2026-11-16): keyed like the build switches
@@ -428,12 +436,18 @@ OUTPUT_ENV = ("BNGE_ONEWAY_JOINS", "BNGE_ROADS_IN_GROUND", "BNGE_ROADZ_TLM_URL")
 # BNE_ROADSYS_AREAS (osmareas.py) at audit only reports how the road system's faces meet OSM's mapped road areas;
 # at on the areas shape the carriageways (keyed, with the areas' build in MapData.versions()).
 UNKEYED_VALUES = {"BNE_ROADSYS": ("", "off", "shadow"), "BNE_ROADSYS_AREAS": ("", "off", "audit")}
+# Switches keyed only when off, and then as "off" whatever its spelling ("OFF", " 0 ", "false"): BNE_GEN_GROUND
+# (genground.py, its OFF_VALUES the same): the generated ground is the default since 2026-11-27, so unset and every
+# other value ("on", "1", "enabled") are the default's keys, and the settings page's Aerial photos one namespace.
+KEYED_ONLY_OFF = {"BNE_GEN_GROUND": ("off", "0", "no", "false")}
 
 
 def keyed_env(k):
     """Is environment variable k part of the build switches' hash (code_key, switches_key)?"""
     if k in UNKEYED_VALUES:
         return os.environ.get(k, "").strip().lower() not in UNKEYED_VALUES[k]
+    if k in KEYED_ONLY_OFF:
+        return os.environ.get(k, "").strip().lower() in KEYED_ONLY_OFF[k]
     return (k.startswith("BNE_") and k not in NOT_SWITCHES) or k in OUTPUT_ENV
 
 
@@ -522,6 +536,11 @@ def keyed_env(k):
 # the end: a roundabout's ring) are the end's own for its drop (native/roadsys handover.rs End.junction), not roads under.
 # BNE_ROADSYS_TUNNELS 2 (earthfast 631): the record's portals dig the approach to the floor (no lift of the floor onto
 # the plans' ground), twin tunnels held at one floor, a twin tube only where both carriageways run side by side.
+# BNE_ROADSYS_TUNNELS 3 (earthfast 636): a lid under a road crossing over the tube stays a lid however short (where
+# the road's lowest lid fits); twin floors at one height cut on one seam (roadmesh.trim_overlaps); a cover's followed
+# top under the ground, read past its sides (portals); round a tunnel the record does not build (under water) the
+# terrain targets as without the record (roadsys.pins_near legacy); twins paired by the record's rule only when both
+# are the record's.
 # BNE_ROADSYS=surface 7 (M5 round 5, earthfast 632): the ceiling counts a ground road or railway beside a deck within the
 # deck's own need (ceil.rs allow), not the read's deepest deck's, so each caller reads the decks near its own points
 # (roadsys.ceil_of_cell's box) and a node's value is the same whichever box asked.
@@ -531,17 +550,29 @@ def keyed_env(k):
 # (grading._landings_each), not the batch's union with other cells' copies of a deck end.
 # BNE_ROADSYS=surface 10 (M5 round 7): each deck end's landing from the copy of the cell the end lies in
 # (grading._landings_in), whichever cells were read round the points.
+# BNE_ROADSYS=surface 11 (M5 round 7): ... the end at its 0.1 m key and its direction to 1e-4 instead, the same
+# whichever cells were read, and a batch of pins planned with the union's landings again (9's per-part landings and
+# 10's reads of every end's own cell cost 2-5x the CPU where the map's reads are short and never kept).
+# BNE_ROADSYS=surface 12 (M5 round 8, earthfast 643): a short chain keeps its profile's deck end where the plans' ground
+# past it lies more than 0.75 m off, and its approach is ramped to it at its class grade, ending short of its first
+# junction (roadsys._keep_ends, pins_near's ramps; native/roadsys endmatch.rs kept_ends / approach_run / ramp_dz).
+# BNE_ROADSYS=surface 13 (M5 round 8, earthfast 643): a road's plans read the surface model's ground plus the ground
+# filter's cut where that cut is the road's own embankment (grading._Planner._embank_obs, earthfast embank_lift).
+# BNE_ROADSYS=surface 14 (M5 round 8): a kept deck end wholly or not at all, never on a link; the embankment in the plans'
+# ground itself (embankfield through plan_elev, BNE_ROADSYS_EMBANK=on), not in the plans' obs.
 ROADSYS_STRUCTURES_VERSION = 2
-ROADSYS_SURFACE_VERSION = 10
+ROADSYS_SURFACE_VERSION = 14
 SWITCH_VERSIONS = {"BNE_LEVEL_SPACING": 5, "BNE_FAST_DECK_GROUND": 2, "BNE_UNDER_SPEED": 2, "BNE_FAST_GAP": 5,
                    "BNE_RACEWAY_DIG": 2, "BNE_DIRT_BUMP": 2, "BNE_DIRT_BANK": 2, "BNE_DECK_STRUCT": 5,
                    "BNE_ROADSHAPE": 11, "BNE_DECK_SKEW": 1, "BNE_ROADSYS": 4, "BNE_ROADSYS_XSEC": 1,
-                   "BNE_ROADSYS_TUNNELS": 2}
+                   "BNE_ROADSYS_TUNNELS": 3}
 
 
 def keyed_value(k, v):
     """The text a set build switch k = v is hashed as (code_key, switches_key, bakepack.switches): k=v, its
     SWITCH_VERSIONS version after it when it has one."""
+    if k in KEYED_ONLY_OFF:
+        v = "off"                       # (keyed only when off: one spelling, KEYED_ONLY_OFF)
     # The surface generation includes the supporting deck and its parapet outline.
     n = 8 if (k, v) == ("BNE_ROADSURF_V3", "surface") else SWITCH_VERSIONS.get(k)
     if k == "BNE_ROADSYS" and v.strip().lower() == "structures":
@@ -602,6 +633,20 @@ def key(kind, *parts):
     return k
 
 
+def frame_parts(lat, lon):
+    """The anchor frame's part of an item's key: its origin as it is, (float(lat), float(lon)), the way blockcache
+    keys the blocks (repr of the frame's lat0 / lon0). Every item built in an anchor's frame (its far tiles and their
+    textures, road, sign and building tiles, the block's base photo) is keyed by it.
+
+    It was each origin rounded to 7 decimals until 2026-11-26: two frames under 5e-8 degrees (~5 mm) apart shared one
+    key, so an item built in the one was served to the other. A far tile at the exact level is the block's own lattice
+    rounded to its height quantum; built in a frame a millimetre off it was one quantum (1/64 m) off the block at
+    0.1-1 % of its vertices, at random spots (MeshDrive64Test l2_bad, the gates' shared test cache: the drive's
+    rebase anchor is the car's spot, a few 1e-7 degrees apart from run to run with the load). The mod's anchors are
+    on its grid (geodesy.snapAnchor: 6 decimals), where round(x, 7) is x: their keys are the same as before."""
+    return float(lat), float(lon)
+
+
 # Items kept across code changes (the user, 2026-11-02: road plans and cell facts survive updates): keyed by their
 # output's format number instead of the code (plancache.PLANS_FORMAT, roads.FACTS_FORMAT: bumped whenever a change
 # makes other output; tests/test_bake_formats.py fails on its fixture until they are), with the build switches still.
@@ -644,9 +689,7 @@ _switches = []
 # skins; switches_key itself; the stale generations) still holds them. A switch is listed only with both proofs
 # (tests/test_plan_neutral.py): no function the planning and the cell facts can reach reads it or anything it sets
 # (the static guard), and the portcheck corpus's plans and facts byte-identical with it on (build.py, plancmp, factcmp).
-# A change that makes one of these reach the plans or facts must take it off this list in the same commit. (Not listed
-# though the planning never reads it: BNE_GEN_GROUND, whose gated code drives the photo pipeline that feeds planning
-# inputs; tests/test_plan_neutral.py NOT_LISTED says why for each.)
+# A change that makes one of these reach the plans or facts must take it off this list in the same commit.
 PLAN_NEUTRAL = {
     "BNE_ROADSIGNS": "roadsigns.ON: the sign tiles' road signs (signstream), never the roads layer, plans or facts",
     "BNE_NL_ROADSIGNS": "roadsigns.NL_ON: the Dutch sign system in the sign tiles (roadsigns.system), as above",
@@ -658,6 +701,14 @@ PLAN_NEUTRAL = {
     "BNE_PRIORITY_STOPS": "furniture.PRIORITY_STOPS: stop signs / AI right of way at junctions (props, AI graph)",
     "BNE_CLIFF_WALLS": "roads.CLIFF_WALLS_ON: rock faces for tall rural cuts' walls (road tiles' retaining_walls)",
     "BNE_DROP_RAILS": "droprails.enabled: guard rails on a drop's side of rural roads (road tiles' props)",
+    # (the Graphics page's Ground, "Aerial photos": its other values are the default's keys anyway, KEYED_ONLY_OFF; the
+    # portcheck corpus, 2026-11-27: build.py --online over all 8 places (laramie, fells_point, manhattan_penn,
+    # vienna_s1_rautenweg, stelvio, phoenix_i10, zermatt, tromso) on a filled copy of the corpus cache with no roadsurf
+    # store, unset against BNE_GEN_GROUND=off, and unset again as the control: plancmp 116 plans and factcmp 1243 facts
+    # identical both ways)
+    "BNE_GEN_GROUND": "genground.ON off (the 1 m photos): the base photos, far textures and roofs only; its photo "
+                      "pipeline state never reaches the planning (test_plan_neutral GATED_WRITES_OK / GATED_CALLS_OK), "
+                      "roadsurf's verdicts from photos on the disk are keyed per cell (cell_tags) and never archived",
 }
 PLAN_KINDS = ("plans", "cellfacts")     # the format-keyed kinds whose markers hold plans_switches_key
 
