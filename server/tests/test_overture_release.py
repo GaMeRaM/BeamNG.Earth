@@ -324,21 +324,23 @@ class PickTest(unittest.TestCase):
         """tq259 round 7 own pass: the pick's cache folder and offline came from a scan of the options' text, so an
         abbreviation earthd takes ("--cache-d X", "--off") or "~" was missed (the default cache, a network pick)."""
         import launcher
-        with mock.patch.object(launcher, "app_settings", return_value={"cacheDir": "/saved"}):
-            self.assertEqual(launcher.pick_cache_dir(None, ["--cache-d", "/x"]), "/x")
-            self.assertEqual(launcher.pick_cache_dir(None, ["--cache-dir=~/c"]), os.path.expanduser("~/c"))
-            self.assertEqual(launcher.pick_cache_dir(None, ["--port", "bad", "--cache-dir", "/x"]), "/saved")
-        self.assertEqual(launcher.options_cache(["--off"], "/d"), ("/d", True))
-        self.assertEqual(launcher.options_cache(["--port", "bad"], "/d"), ("/d", True),
+        # Rooted paths without a drive are relative to the current drive on Windows.
+        x, y, given, d, saved = (os.path.abspath(name) for name in ("x", "y", "given", "d", "saved"))
+        with mock.patch.object(launcher, "app_settings", return_value={"cacheDir": saved}):
+            self.assertEqual(launcher.pick_cache_dir(None, ["--cache-d", x]), x)
+            self.assertEqual(launcher.pick_cache_dir(None, ["--cache-dir=~/c"]), os.path.abspath(os.path.expanduser("~/c")))
+            self.assertEqual(launcher.pick_cache_dir(None, ["--port", "bad", "--cache-dir", x]), saved)
+        self.assertEqual(launcher.options_cache(["--off"], d), (d, True))
+        self.assertEqual(launcher.options_cache(["--port", "bad"], d), (d, True),
                          "a refused command is offline: nothing fetched for it (round 8, Codex r259j #3)")
-        self.assertEqual(launcher.options_cache([], "/d"), ("/d", False))
+        self.assertEqual(launcher.options_cache([], d), (d, False))
         seen = []
         with mock.patch.object(op, "Pick", side_effect=lambda cache, offline=False: seen.append((cache, offline))):
             import start
-            launcher.overture_pick(argparse.Namespace(extra=["--", "--off"], cache_dir="/given"))
-            with mock.patch("apppaths.app_settings", return_value={"cacheDir": "/saved"}):
-                start.overture_pick(["--cache-d", "/y", "--off"])
-        self.assertEqual(seen, [("/given", True), ("/y", True)])
+            launcher.overture_pick(argparse.Namespace(extra=["--", "--off"], cache_dir=given))
+            with mock.patch("apppaths.app_settings", return_value={"cacheDir": saved}):
+                start.overture_pick(["--cache-d", y, "--off"])
+        self.assertEqual(seen, [(given, True), (y, True)])
 
     def test_constants_agree(self):
         import cdn
