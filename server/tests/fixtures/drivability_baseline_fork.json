@@ -780,7 +780,7 @@
   }
  },
  "paris_maillot_1083": {
-  "steps": 680,
+  "steps": 676,
   "parts": {
    "bridge:03416596-4287-47ca-a11f-def3e0e3acfc": {
     "step_m": 0.062,
@@ -808,9 +808,9 @@
     "lift_g": 0.0
    },
    "bridge:bb5e4cb6-9083-4129-82cb-1062c99438e2": {
-    "step_m": 0.1451,
-    "grade": 0.2413,
-    "lift_g": 2.1623
+    "step_m": 0.0847,
+    "grade": 0.1069,
+    "lift_g": 1.0966
    },
    "bridge:cd8b30a4-3e7f-4956-b265-ba19c0ae81b7": {
     "step_m": 0.0863,
@@ -818,9 +818,9 @@
     "lift_g": 1.3867
    },
    "bridge:ea7bf85b-5eee-46fc-9922-321e0b735929": {
-    "step_m": 1.7557,
-    "grade": 1.0236,
-    "lift_g": 11.4125
+    "step_m": 0.7645,
+    "grade": 0.845,
+    "lift_g": 9.6443
    },
    "bridge:f222a26e-6b74-4b4e-9143-6899669082af": {
     "step_m": 0.0304,

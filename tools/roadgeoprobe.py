@@ -194,7 +194,7 @@ def main():
             c0 = time.process_time()
             olds = {}
             for tx, ty in sorted(ts):
-                path, _n, _p = bw.roads_tile(1, lat, lon, 15, tx, ty, old, "/x", True, 0.0, buildings=True,
+                path, *_ = bw.roads_tile(1, lat, lon, 15, tx, ty, old, "/x", True, 0.0, buildings=True,
                                              gas_stations=True, q=q)
                 d = json.load(open(os.path.join(old, os.path.basename(path))))
                 if "road" in d:
