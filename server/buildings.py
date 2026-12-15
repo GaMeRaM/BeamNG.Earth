@@ -768,6 +768,9 @@ MAST_SLENDER = 8.0
 MAST_TOP_SHARE = 0.9        # a building part is a mast only reaching this share of its building's top (or mapped metal)
 CROWN_MIN_M = 60.0          # m: a part of a building this tall with a sloped or curved top and no roof material: metal
 MAST_RGB = (0.62, 0.64, 0.66)
+# (a heightless part fills to the building's height, unless that height is just the parts' own top: within this many m
+# of the tallest known part's top, BNE_PART_FILL_TOL_M)
+PART_FILL_TOL_M = float(os.environ.get("BNE_PART_FILL_TOL_M", "1.0"))
 GREENHOUSE_CLASSES = {"greenhouse", "glasshouse"}
 GREENHOUSE_H = 6.0          # m to the gutter of a commercial block (no height mapped)
 GREENHOUSE_SMALL_M2 = 150.0     # m2: a garden greenhouse this small at most ...
@@ -1167,7 +1170,9 @@ def plan(ring, attrs, neighbours=0, lat=None, lon=None, look=None, town=False, d
                      and (not part or (float(attrs.get("_part_min") or 0.0) > 0.0
                                        and float(attrs.get("_part_min") or 0.0) + h
                                        >= MAST_TOP_SHARE * float(attrs["building_height"]))))):
-        look = custom_look(METALWALL, MAST_RGB)
+        # (a mast keeps the colour mapped on it: the Palace of Culture's spire, Warsaw, is mapped gold, #F2C200, and was
+        # grey steel, 2026-11-17)
+        look = custom_look(METALWALL, parse_color(attrs.get("facade_color")) or MAST_RGB)
         mroof = ROOF_ALIASES.get((attrs.get("roof_shape") or "").lower(), (attrs.get("roof_shape") or "").lower())
         rh_m = mapped_roof_h(mroof, attrs.get("roof_height")) if mroof == "pyramidal" else None
         walls = max(h - rh_m, 1.0) if rh_m else h
@@ -2744,18 +2749,26 @@ def build_parts(specs_and_ground, lite=False, max_verts=MAX_MESH_VERTS, with_lod
     Each building is built once (build draws them one by one) and the meshes joined. with_lod: each mesh carries the
     lite mesh of its buildings as a 7th element (write: the shape's coarse detail). A building too big for one
     standard mesh travels alone to the exporter, which can split it without losing its shading or LOD."""
-    parts, cur, cur_lite, n = [], [], [], 0
+    parts, cur, cur_lite, lod_items, n = [], [], [], [], 0
     if not isinstance(specs_and_ground, (list, tuple)):
         specs_and_ground = list(specs_and_ground)
     prepared = None
     if any(item[0].fr_house for item in specs_and_ground) and max_verts == MAX_MESH_VERTS:
         import francehouse_mesh
         prepared = francehouse_mesh.prepared_parts(specs_and_ground, lite, with_lod, max_verts)
+    make_lod = with_lod and not lite
+    batch_lod = False
+    if make_lod and prepared is None:
+        import shells
+        batch_lod = not shells.ON  # watertight shells must still close each footprint separately
 
     def flush():
         if cur:
             mesh = _concat(cur)
-            parts.append(mesh + (_concat(cur_lite) if cur_lite else None,) if with_lod and not lite else mesh)
+            if make_lod:
+                coarse = build(lod_items, lite=True) if batch_lod else (_concat(cur_lite) if cur_lite else None)
+                mesh += (coarse,)
+            parts.append(mesh)
 
     for i, item in enumerate(specs_and_ground):
         one = prepared[i][0] if prepared is not None else build([item], lite)
@@ -2763,10 +2776,12 @@ def build_parts(specs_and_ground, lite=False, max_verts=MAX_MESH_VERTS, with_lod
             continue
         if cur and n + len(one[0]) > max_verts:
             flush()
-            cur, cur_lite, n = [], [], 0
+            cur, cur_lite, lod_items, n = [], [], [], 0
         cur.append(one)
         n += len(one[0])
-        if with_lod and not lite:
+        if batch_lod:
+            lod_items.append(item)
+        elif make_lod:
             o = prepared[i][1] if prepared is not None else build([item], lite=True)
             if o is not None:
                 cur_lite.append(o)
@@ -5283,8 +5298,13 @@ def tile_buildings(frame, x0, y0, x1, y1, layers, elev, water=None, part_layers=
                 # without a height takes the building's (else its lowest known part's)
                 look = _hash01(str(key), "look")
                 bh = at.get("height")
-                fill = float(bh) if bh is not None and np.isfinite(bh) and bh > 0 else \
-                    min(p[1][0] + p[1][1] for p in bparts if p[1] is not None)
+                known_tops = [p[1][0] + p[1][1] for p in bparts if p[1] is not None]
+                # (... but not where the building's height is just its parts' top: Overture's outline of the Palace of
+                # Culture, Warsaw, is 237 m, its spire's, and its 606 m2 roof part west of the tower, mapped with no
+                # height, was drawn a 0-237 m prism; it takes the lowest part's top, as with no building height, while
+                # a church's heightless tower under a taller outline still takes the outline's, 2026-11-17)
+                fill = float(bh) if bh is not None and np.isfinite(bh) and bh > 0 \
+                    and abs(float(bh) - max(known_tops)) > PART_FILL_TOL_M else min(known_tops)
                 top = max([fill] + [p[1][0] + p[1][1] for p in bparts if p[1] is not None])
                 # (a part with no material or colour of its own takes its siblings' most common: half of New York by
                 # Gehry's parts are "metal", the others mapped bare; of equally common ones the first part's: a set's
@@ -5575,14 +5595,15 @@ def tile_buildings(frame, x0, y0, x1, y1, layers, elev, water=None, part_layers=
                     at = dict(at, **{k_: v_ for k_, v_ in t_at.items()
                                      if k_ == "class" or at.get(k_) is None})
                     break
-        if bag_match is not None and look is None and mh <= 0.5 and ok[i0:i1].all():
+        valid_ground = ok[i0:i1].all()
+        if bag_match is not None and look is None and mh <= 0.5 and valid_ground:
             import threedbag
             at = threedbag.apply(at, bag_match.match(float(la_all[i0:i1].mean()), float(lo_all[i0:i1].mean()),
                                                      abs(_area2(ring)) / 2, at.get("bag_id")))
         if mh > 0.5 and at.get("height") is not None and np.isfinite(at["height"]) and look is None:
             at = dict(at, height=max(2.5, float(at["height"]) - mh))     # a building's own height range
         if francehouses.ON:
-            if not ok[i0:i1].all():
+            if not valid_ground:
                 continue
             hlat, hlon = float(la_all[i0:i1].mean()), float(lo_all[i0:i1].mean())
             at = dict(at, _fr_location=(hlat, hlon), _fr_altitude=float(np.nanmean(g_all[i0:i1])),
@@ -5603,8 +5624,7 @@ def tile_buildings(frame, x0, y0, x1, y1, layers, elev, water=None, part_layers=
             spec.holes = at["_holes"]
         spec.portal = bool(at.get("portal"))
         spec.ml = bool(at.get("ml"))
-        i0, i1 = (ends[k - 1] if k else 0), ends[k]
-        if not ok[i0:i1].all():
+        if not valid_ground:
             continue
         g = up_all[i0:i1].copy()
         if at.get("ml") and ways_xy is not None and _ml_steep(ring, g, ways_xy):
@@ -5895,7 +5915,7 @@ DRIVEWAY_W = 3.2            # m
 DRIVEWAY = {"m": "road_asphalt_2lane", "tl": 11.0, "p": 19}     # a road tile chunk's look (roads.LOOK)
 
 
-def doors(items, lines, x0, y0, drives=None, infer_fences=True):
+def doors(items, lines, x0, y0, drives=None, infer_fences=True, bands=None):
     """Prop rows (trees.lua rows, group "door") of a front door per house: on the wall whose middle is
     nearest a road and faces it, a row house's to one side, others' in the middle. lines: [(centreline
     (k, 2) in the anchor frame, half width[, class, urban])]. A building close to an urban main street gets
@@ -6019,8 +6039,10 @@ def doors(items, lines, x0, y0, drives=None, infer_fences=True):
                 drives.append({"m": DRIVEWAY["m"], "w": DRIVEWAY_W, "tl": DRIVEWAY["tl"], "p": DRIVEWAY["p"],
                                "n": [[round(float(pp[0]), 3), round(float(pp[1]), 3), 0.0] for pp in pts]})
         if infer_fences and spec.roof != "flat" and not narrow and _hash01(spec.seed, "fence") < FENCE_SHARE:
-            rows.extend(_front_fence(spec, a, d, Le, f, A[kseg], D[kseg], L2[kseg], SHALF[kseg], gmin,
-                                     drives is not None and spec.wall and Le >= 7.0, (A, B, SHALF)))
+            fence = _front_fence(spec, a, d, Le, f, A[kseg], D[kseg], L2[kseg], SHALF[kseg], gmin,
+                                     drives is not None and spec.wall and Le >= 7.0, (A, B, SHALF))
+            if not bands or not bands.intersects([r[1:3] for r in fence], FENCE_SEG_M / 2):
+                rows.extend(fence)
         p = a + d * (Le * f) + out * DOOR_OUT_M
         gd = door_ground(spec, edge, Le * f, gmax) if spec.stoop else gmax     # a stoop's door: over its own ground
         base = gd + (STOOP_H if spec.stoop else 0.0) + (PORCH_DECK_M if spec.porch else 0.0)   # (the deck / stoop)
@@ -6665,7 +6687,10 @@ def road_tile_items(
                 mlat, mlon, _corrected, source = threedmr.model_position(mid, cache_dir)
                 mx, my, _ = frame.geodetic_to_enu(mlat, mlon, 0.0)
             except Exception:
+                import revisit
+
                 log.warning("3dmr model %s: info failed", mid, exc_info=True)
+                revisit.fault()     # (the tile built without it is not kept: tried again next visit, tq515)
                 continue
             if x0 <= mx < x1 and y0 <= my < y1:
                 custom.append(
@@ -6888,12 +6913,24 @@ def bridge_shift(fp, centre, lines):
     return float(dus[a[k]]), float(dvs[b[k]])
 
 
+def _whole_layer(layer):
+    """A roads layer bridge_align may keep an alignment of: had, not a parquet stand-in (mapdata's _bnge_fallback),
+    not marked short (roads._mark: _bnge_short)."""
+    if layer is None:
+        return False
+    d = getattr(layer, "__dict__", {})
+    h = d.get("_bnge_short")
+    return d.get("_bnge_fallback") is None and (h is None or h[0] is None)
+
+
 def bridge_align(frame, fp, centre, key, cell_fn):
     """centre (x, y) of a model bridge (bridge_footprints') moved onto its mapped bridge (bridge_shift, over the mapped
     bridges of the map cells under its deck: cell_fn(key) -> their roads layer), the same in every tile (kept per
-    model: _ALIGN_MEMO)."""
+    model: _ALIGN_MEMO, only when made from whole reads: _whole_layer and the memo scope's own inputs complete,
+    Build.inputs_complete: not the process's faults from other threads, tq537 as tq523 r1)."""
     import logging
     import mapcells
+    import revisit
     import threedmr
 
     mid, mlat, mlon = key
@@ -6908,13 +6945,21 @@ def bridge_align(frame, fp, centre, key, cell_fn):
         m = BRIDGE_ALIGN_MAX_M + BRIDGE_ALIGN_NEAR_M
         box = (centre[0] + x.min() - m, centre[1] + y.min() - m, centre[0] + x.max() + m, centre[1] + y.max() + m)
         la, lo, _ = frame.enu_to_geodetic(np.array([box[0], box[2]]), np.array([box[1], box[3]]), np.zeros(2))
-        layers = [cell_fn(c) for c in mapcells.cells_for_bbox(float(la.min()), float(lo.min()), float(la.max()),
-                                                               float(lo.max()))]
-        du, dv = bridge_shift(fp, centre, mapped_bridge_lines(frame, layers, box))
+        # (tq533, Rule K: kept only from whole reads: a stand-in cell, a lidar-rule layer, a short row replayed in the
+        # level ranges each say their fault here, the caller's scopes too (a local scope: tunnellids'); a degraded
+        # answer is this tile's alone, the next tile asks again, else it took it with no fault into kept bytes.
+        # tq537: the gate is rd.inputs_complete (its reads' faults, lidar faults and untils, its pool tasks' taken
+        # too), not revisit.saveable: a fault of the process's from another thread meanwhile (an unrelated shard
+        # fetch's) is no input of this alignment and kept it out, so the next tile read the cell again, in that
+        # source's cooldown a stand-in: another position. As mapdata._lane_context (tq523 r1), dem and deckseat)
+        with revisit.scope(local=True) as rd:
+            layers = [cell_fn(c) for c in mapcells.cells_for_bbox(float(la.min()), float(lo.min()), float(la.max()),
+                                                                   float(lo.max()))]
+            du, dv = bridge_shift(fp, centre, mapped_bridge_lines(frame, layers, box))
         dx, dy = threedmr.deck_xy(fp, du, dv)
         nla, nlo, _ = frame.enu_to_geodetic(centre[0] + float(dx), centre[1] + float(dy), 0.0)
         got = (float(nla), float(nlo))
-        if all(layer is not None for layer in layers):      # (a cell not had: asked again by the next tile)
+        if rd.inputs_complete and all(_whole_layer(layer) for layer in layers):     # (a cell not had: asked again)
             _ALIGN_MEMO[k] = got
         if du or dv:
             logging.getLogger("earthd.buildings").info(

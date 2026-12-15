@@ -272,7 +272,7 @@ class AsyncCancellationTest(unittest.IsolatedAsyncioTestCase):
         lat, lon, _ = frame.enu_to_geodetic(25600., 0., 0.)
         new_key = geotiles.tile_of(lat, lon)
 
-        def build(aid, gx, gy, *args):
+        def build(aid, gx, gy, *args, **kwargs):
             requests[gx, gy] = workcancel.current()
             if (gx, gy) == old_key:
                 entered.set()

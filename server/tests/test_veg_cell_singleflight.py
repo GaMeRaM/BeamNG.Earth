@@ -14,13 +14,18 @@ import vegetation as veg
 import xproc
 
 
+class MapData:
+    def versions(self):
+        return {"release": "test"}
+
+
 def items():
     return veg.Items(*(np.array([n], dtype=np.float64) for n in range(9)))
 
 
 def read_cell(cache, go, release, events, result):
     """A real spawn process with synthetic generation: no raster downloads or hardware speed assumptions."""
-    v = veg.Vegetation(None, cache)
+    v = veg.Vegetation(MapData(), cache)
     once = xproc.once
 
     def traced(*args, **kwargs):
@@ -48,7 +53,7 @@ def read_cell(cache, go, release, events, result):
 
 def leave_claim(cache):
     """A producer that exits before publishing: its cache claim survives the process."""
-    v = veg.Vegetation(None, cache)
+    v = veg.Vegetation(MapData(), cache)
     if not xproc.take(v._path(1, 2) + '.lock'):
         raise RuntimeError('test claim was not acquired')
 
@@ -74,7 +79,7 @@ class CellSharingTest(unittest.TestCase):
                 for p in procs:
                     p.join(20)
                     self.assertEqual(p.exitcode, 0)
-                v = veg.Vegetation(None, cache)
+                v = veg.Vegetation(MapData(), cache)
                 with patch.object(v, '_build', side_effect=AssertionError('warm read must not rebuild')):
                     self.assertEqual(len(v.cell((14, 10946, 5019))), 1)
                 self.assertFalse(Path(v._path(10946, 5019) + '.lock').exists())
@@ -92,7 +97,7 @@ class CellSharingTest(unittest.TestCase):
 
     def test_failed_producer_releases_claim_and_next_reader_recovers(self):
         with tempfile.TemporaryDirectory() as cache:
-            v = veg.Vegetation(None, cache)
+            v = veg.Vegetation(MapData(), cache)
             with patch.object(v, '_build', side_effect=OSError('canopy unavailable')):
                 with self.assertRaisesRegex(OSError, 'canopy unavailable'):
                     v.cell((14, 1, 2))
@@ -102,7 +107,7 @@ class CellSharingTest(unittest.TestCase):
 
     def test_cancelled_producer_releases_claim_without_caching(self):
         with tempfile.TemporaryDirectory() as cache:
-            v = veg.Vegetation(None, cache)
+            v = veg.Vegetation(MapData(), cache)
             with patch.object(v, '_build', side_effect=pools.Abandoned('moved away')):
                 with self.assertRaises(pools.Abandoned):
                     v.cell((14, 1, 2))
@@ -116,7 +121,7 @@ class CellSharingTest(unittest.TestCase):
             p.join(20)
             try:
                 self.assertEqual(p.exitcode, 0)
-                v = veg.Vegetation(None, cache)
+                v = veg.Vegetation(MapData(), cache)
                 self.assertTrue(Path(v._path(1, 2) + '.lock').exists())
                 with patch.object(veg, 'CELL_WAIT_S', 0.2), patch.object(veg, 'CELL_LIVE_S', 0.2), \
                         patch.object(v, '_build', return_value=items()):
@@ -129,7 +134,7 @@ class CellSharingTest(unittest.TestCase):
 
     def test_failed_cache_publication_releases_claim(self):
         with tempfile.TemporaryDirectory() as cache:
-            v = veg.Vegetation(None, cache)
+            v = veg.Vegetation(MapData(), cache)
             with patch.object(v, '_build', return_value=items()), \
                     patch.object(veg.staging, 'replace_cached', side_effect=PermissionError('file busy')):
                 with self.assertRaises(PermissionError):
@@ -138,9 +143,9 @@ class CellSharingTest(unittest.TestCase):
 
     def test_dem_incomplete_does_not_publish_a_cell_to_other_readers(self):
         with tempfile.TemporaryDirectory() as cache:
-            v = veg.Vegetation(None, cache)
+            v = veg.Vegetation(MapData(), cache)
             def build(x, y):
-                v._tl.dem_failed = True
+                v._short()
                 return items()
             with patch.object(v, '_build', side_effect=build):
                 self.assertEqual(len(v._load(1, 2)), 1)
@@ -149,7 +154,7 @@ class CellSharingTest(unittest.TestCase):
 
     def test_corrupt_cache_is_rebuilt_and_shared(self):
         with tempfile.TemporaryDirectory() as cache:
-            v = veg.Vegetation(None, cache)
+            v = veg.Vegetation(MapData(), cache)
             path = Path(v._path(1, 2))
             path.parent.mkdir(parents=True)
             path.write_bytes(b'cut-off archive')
@@ -161,7 +166,7 @@ class CellSharingTest(unittest.TestCase):
 
     def test_bounded_wait_fallback_does_not_release_another_producers_claim(self):
         with tempfile.TemporaryDirectory() as cache:
-            v = veg.Vegetation(None, cache)
+            v = veg.Vegetation(MapData(), cache)
             with patch.object(xproc, 'once', return_value=(None, False)), \
                     patch.object(xproc, 'release') as release, patch.object(v, '_build', return_value=items()):
                 self.assertEqual(len(v._load(1, 2)), 1)

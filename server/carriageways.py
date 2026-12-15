@@ -33,7 +33,6 @@ not feasible. This module only assembles its inputs and reports measured converg
 import logging
 import math
 import os
-import time
 
 import numpy as np
 import dnp
@@ -55,9 +54,9 @@ GROUND_W = float(os.environ.get("BNE_CW_GROUND", "0.2"))
 ANCHOR_W = float(os.environ.get("BNE_CW_ANCHOR", "5"))
 END_W = ANCHOR_W        # (the name before)
 ROUNDS = 150            # sparse QP iterations at most
-# s one region's solves may take at most: exhaustion is reported and the region is not persisted. A worker past
-# earthd's road-tile timeout (300 s) is restarted, its work lost, and the tile built again from the start.
-BUDGET_S = float(os.environ.get("BNE_CW_BUDGET_S", "30"))
+# Each solve must fit 150 rounds in the remaining region budget. Charge only completed rounds.
+# The 12,150-sample, 149-coupling benchmark reserves 1,844,850 units and uses 73,794 in six rounds.
+REGION_WORK_LIMIT = 3_000_000
 TOUCH_M = 0.75          # m: parts whose ends are this close are joined
 COUPLE_M = 2.5          # m: a chain's end this close to another chain meets it and is held to its height (a slip road's
                         # end lies up to ~2 m short of the node its overpass starts at: it stayed at the ground beside a
@@ -212,40 +211,8 @@ def weights(br, from_end, trust=TRUST_M):
     return np.where(br, 0.0, w)
 
 
-def solve_components(chains, couplings=(), deadline=None, diagnostics=None):
-    """Solve disconnected networks separately; constraints and the objective have no terms between them.
-
-    Preserve chain order and one shared deadline. Connected bridge/road levels still form one QP.
-    """
-    n = len(chains)
-    parent = list(range(n))
-    def root(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-    cp = list(couplings)
-    for a, _i, b, _j, _kind, _value in cp:
-        ra, rb = root(a), root(b)
-        parent[rb] = ra
-    groups = {}
-    for i in range(n): groups.setdefault(root(i), []).append(i)
-    if len(groups) <= 1:
-        return solve(chains, cp, deadline=deadline, diagnostics=diagnostics)
-    deadline = time.monotonic() + BUDGET_S if deadline is None else deadline
-    out = [None] * n
-    for ids in groups.values():
-        remap = {old: new for new, old in enumerate(ids)}
-        constraints = [(remap[a], i, remap[b], j, kind, value)
-                       for a, i, b, j, kind, value in cp if a in remap]
-        info = {}
-        z = solve([chains[i] for i in ids], constraints, deadline=deadline, diagnostics=info)
-        if not info['converged']:
-            if diagnostics is not None: diagnostics.update(info)
-            raise RuntimeError(f"carriageway component: {info.get('status', 'not converged')}")
-        for i, values in zip(ids, z): out[i] = values
-    if diagnostics is not None: diagnostics.update(converged=True, feasible=True, status='SolvedComponents')
-    return out
+class SolveFailure(RuntimeError):
+    """The solver rejected a profile for these inputs and deterministic work limits."""
 
 
 def solve(chains, couplings=(), rounds=ROUNDS, deadline=None, diagnostics=None):
@@ -254,10 +221,11 @@ def solve(chains, couplings=(), rounds=ROUNDS, deadline=None, diagnostics=None):
     chains: dicts with t/w (n,), grade, K, optional lo/hi (n,), lam, step, length.
     couplings: (chain a, sample i, chain b, sample j, "eq" or "ge", value).
     Negative sample indices address a chain's end as in NumPy. Optional diagnostics receives
-    convergence, budget and measured constraint residuals. The returned profiles retain input order.
+    convergence and measured constraint residuals. Failure raises RuntimeError with the solver status.
+    Profiles retain input order. The legacy deadline argument has no effect on termination.
     """
     import fast
-    fast.require(156, "carriageway_profiles")
+    fast.require(677, "carriageway_profiles")
     target = [np.asarray(c["t"], np.float64) for c in chains]
     offsets = np.r_[0, np.cumsum([len(t) for t in target])].astype(np.int64)
     pack = lambda arrays: np.ascontiguousarray(np.concatenate(arrays) if arrays else np.zeros(0), np.float64)
@@ -277,18 +245,17 @@ def solve(chains, couplings=(), rounds=ROUNDS, deadline=None, diagnostics=None):
         raise ValueError("carriageway coupling kind must be eq or ge")
     rows = np.asarray([(a, i, b, j, int(kind == "ge")) for a, i, b, j, kind, _v in cp], np.int64).reshape(-1, 5)
     values = np.asarray([v for _a, _i, _b, _j, _kind, v in cp], np.float64)
-    budget = float(deadline) - time.monotonic() if deadline is not None else BUDGET_S
-    if np.isnan(budget):
+    if deadline is not None and math.isnan(float(deadline)):
         raise ValueError("carriageway deadline must not be NaN")
-    budget = max(0.0, budget)
     z, info = fast._ef.carriageway_profiles(pack(target), pack(weights_), pack(lower), pack(upper), offsets,
-                                           parameters, rows, values, rounds, budget)
+                                           parameters, rows, values, rounds, math.inf)
     if diagnostics is not None:
         diagnostics.update(info)
     if not info["converged"] or not info["feasible"]:
-        log.warning("carriageways: %d chains, %d couplings: %s, %d iterations, converged=%s feasible=%s budget=%s; "
+        log.warning("carriageways: %d chains, %d couplings: %s, %d iterations, converged=%s feasible=%s; "
                     "grade excess %.6f, curve excess %.6f, bounds %.3f/%.3f m, junction %.3f m, clearance %.3f m",
-                    len(chains), len(cp), info["status"], info["rounds"], info["converged"], info["feasible"], info["timed_out"],
+                    len(chains), len(cp), info["status"], info["rounds"], info["converged"], info["feasible"],
                     info["grade_excess"], info["curve_excess"], info["lower_shortfall_m"], info["upper_excess_m"],
                     info["junction_gap_m"], info["clearance_shortfall_m"])
+        raise SolveFailure(f"carriageway solve failed ({info['status']})")
     return [z[a:b] for a, b in zip(offsets[:-1], offsets[1:])]

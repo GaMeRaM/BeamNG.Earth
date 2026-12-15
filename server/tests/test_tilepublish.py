@@ -120,7 +120,9 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
             entered, release = threading.Event(), threading.Event()
             main = threading.get_ident()
             pruned = asyncio.Event()
-            server = SimpleNamespace(anchors={1: object(), 2: object()}, _prune_scheduled=set(),
+            server = object.__new__(earthd.Server)
+            server.__dict__.update(anchors={1: object(), 2: object()}, _prune_scheduled=set(),
+                _prune_ready=set(), _prune_timer=None, connections=set(),
                 out_dir=directory, cdae_dir=directory, prune_delay=0., prune_recheck=.01,
                 held_anchors=lambda: set())
             def prune(keep_from, listing=None):

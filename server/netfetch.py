@@ -41,6 +41,7 @@ user name, e-mail, machine name, location or session id is ever sent.
 """
 import collections
 import ioprofiler
+import jobtrace
 import netstate
 import email.utils
 import http.client
@@ -49,11 +50,14 @@ import logging
 import missindex
 import os
 import random
+import re
+import socket
 import ssl
 import threading
 import weakref
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import base64
 import errno
@@ -184,6 +188,7 @@ class HostPolicy:
     gzip: bool = False                      # ask for gzip, decoded here (JSON / text hosts; never with a Range, nor
                                             # where the caller sets Accept-Encoding itself: airports, bdtopo)
     shared: bool = False                    # admitted across the server's processes (SharedGate: SHARED_DIR)
+    max_bytes: int | None = None            # optional hard response cap (wire and decoded bytes)
 
 
 TILE_HOST = dict(redirect_limited=True, binary=True)
@@ -250,13 +255,15 @@ POLICIES = {
     # camera rises above the clouds; public domain, no key)
     "gibs.earthdata.nasa.gov": HostPolicy(rate=8.0, burst=40.0, max_conc=6, daily_budget=6000, cache_ttl=3 * 3600.0,
                                           miss_ttl=3600.0, timeout=20.0, max_attempts=2, optional=True, **TILE_HOST),
-    # NOAA IMS 1 km snow cover (snowfield.py, local weather S1, BNE_LOCAL_WEATHER=snowfield): one ~3 MB day file a
-    # day (two after a gap), public domain, no key; a 404 is "not published yet" (the day's file comes ~14 UTC)
-    "noaadata.apps.nsidc.org": HostPolicy(rate=0.2, burst=2.0, max_conc=1, daily_budget=12, daily_hard=24,
+    # NOAA IMS 1 km snow cover (snowfield.py): one ~3 MB file a day (two after a gap), fetched on demand.
+    # NSIDC lists no rate limit for G02156. We keep the rate and daily caps low to be polite.
+    # A 404 means "not published yet" (the day's file comes ~14 UTC).
+    "noaadata.apps.nsidc.org": HostPolicy(rate=0.2, burst=2.0, max_conc=1, daily_budget=24, daily_hard=48,
                                           miss_ttl=3 * 3600.0, timeout=60.0, max_attempts=2, optional=True,
                                           binary=True),
-    # 20 variables a request = 2 Open-Meteo calls: 500 requests = 1,000 calls a day, hard
-    "api.open-meteo.com": HostPolicy(rate=0.1, burst=2.0, max_conc=1, daily_budget=500, daily_hard=500,
+    # At 2 calls per forecast request, our daily caps are 2,000 soft and 3,000 hard calls.
+    # Free tier: 10,000/day, 5,000/hour and 600/minute per IP and application (terms read 2026-11-30).
+    "api.open-meteo.com": HostPolicy(rate=0.25, burst=4.0, max_conc=1, daily_budget=1000, daily_hard=1500,
                                      cache_ttl=900.0, miss_ttl=None, max_wait=15.0, timeout=10.0, optional=True,
                                      gzip=True),
     # live air traffic (airtraffic.py; off by default, the player's own switch): one ask per ~15 s while it is on and
@@ -398,6 +405,33 @@ POLICIES = {
 # The Wikipedias the map's search asks (geocode.wiki_langs): by the player's country and the computer's language
 WIKIPEDIA_LANGS = ("en", "de", "fr", "it", "es", "pt", "nl", "pl", "cs", "sk", "sv", "no", "da", "fi", "hu", "ro", "el",
                    "tr", "ru", "uk", "ja", "ko", "zh", "hr", "sl", "bg", "sr")
+# Directory requests only. The synth opens every station stream, including a mount's redirect.
+RB_HOST = re.compile(r"[a-z0-9]+\.api\.radio-browser\.info", re.ASCII)
+
+
+def _radio_policy(rate, soft, hard, cap):
+    return HostPolicy(rate=rate, burst=1, max_conc=1, daily_budget=soft, daily_hard=hard,
+                      optional=True, interactive_only=True, gzip=True, max_attempts=1,
+                      max_wait=1, timeout=5, connect_timeout=3, max_bytes=cap)
+
+
+RADIO_BROWSER_POLICY = _radio_policy(1, 2000, 3000, 8 << 20)
+POLICIES.update({
+    "transition.fcc.gov": _radio_policy(0.2, 200, 400, 8 << 20),
+    "www.fcc.gov": _radio_policy(0.2, 200, 400, 8 << 20),
+    "dir.xiph.org": _radio_policy(1 / 60, 10, 20, 32 << 20),
+    "www.weather.gov": _radio_policy(0.1, 20, 40, 4 << 20),
+    "api.weather.gov": _radio_policy(0.2, 500, 800, 512 << 10),
+    "radio.garden": _radio_policy(1, 150, 250, 8 << 20),
+    "opml.radiotime.com": _radio_policy(0.5, 100, 150, 4 << 20),
+    "us.api.iheart.com": _radio_policy(1 / 60, 10, 20, 8 << 20),
+    "playerservices.streamtheworld.com": _radio_policy(0.5, 100, 150, 16 << 10),
+})
+# The radio's station lookups get their own lane and day's count ("query.wikidata.org#radio"): the map search's
+# Enter-only category searches keep their own 50/100 a day.
+POLICIES["query.wikidata.org#radio"] = replace(POLICIES["query.wikidata.org"], daily_budget=150, daily_hard=250,
+                                               max_bytes=4 << 20)
+
 POLICIES.update({f"{lang}.wikipedia.org": HostPolicy(rate=4.0, burst=8.0, max_conc=2, daily_budget=3000, daily_hard=5000,
                                                      cache_ttl=7 * DAY, miss_ttl=None, max_wait=3.0, timeout=6.0,
                                                      max_attempts=1, optional=True, gzip=True)
@@ -449,6 +483,8 @@ POLICIES["orthos.its.ny.gov"] = replace(POLICIES["orthos.its.ny.gov"], rate=2.0,
 _CDN_HOST = os.environ.get("BNGE_CDN_BASE", "https://tiles.tgforever.net").split("://", 1)[-1].split("/", 1)[0]
 POLICIES[_CDN_HOST] = HostPolicy(rate=50.0, burst=200.0, max_conc=16, daily_budget=60000, allow_prefetch=True,
                                  offline_ok=True, miss_ttl=30 * DAY, **TILE_HOST)
+POLICIES[_CDN_HOST + "#snowpack"] = replace(POLICIES[_CDN_HOST], max_attempts=1, timeout=5.0, connect_timeout=3.0,
+                                           miss_ttl=None, optional=True)
 # A self-hosted BeamMP collector gets the server list's limits too (keep existing policies for known hosts).
 _SERVER_LIST_HOST = urlsplit(os.environ.get("BNGE_SERVER_LIST_URL", "https://earth.tgforever.net/servers")).hostname
 if _SERVER_LIST_HOST:
@@ -549,6 +585,15 @@ ROLES = {
     "gibs.earthdata.nasa.gov": "the clouds seen from space; a clear sky from orbit meanwhile",
     "noaadata.apps.nsidc.org": "the satellites' snow map (Local snow); the snow from the weather alone meanwhile",
     "api.open-meteo.com": "live weather; the weather stays as it is meanwhile",
+    "transition.fcc.gov": "US radio transmitter records for the weekly FCC pack",
+    "www.fcc.gov": "US radio transmitter records for the weekly FCC pack",
+    "dir.xiph.org": "Icecast streams for radio stations",
+    "www.weather.gov": "NOAA Weather Radio transmitters",
+    "api.weather.gov": "National Weather Service forecasts and alerts",
+    "radio.garden": "local radio stations and channels from Radio Garden",
+    "opml.radiotime.com": "radio station matches from TuneIn",
+    "us.api.iheart.com": "US radio stations from iHeart",
+    "playerservices.streamtheworld.com": "stream addresses for identified radio stations",
     "api.adsb.lol": "live air traffic; the other aircraft sources stand in",
     "api.airplanes.live": "live air traffic (a stand-in source)",
     "opendata.adsb.fi": "live air traffic (a stand-in source)",
@@ -593,13 +638,30 @@ _quiet = threading.local()      # set while a "predownload" request runs: its er
 class FetchError(IOError):
     """A request that did not give data. retry_after: s before asking this host again helps."""
 
-    def __init__(self, msg, url=None, host=None, retry_after=0.0, status=None):
+    def __init__(self, msg, url=None, host=None, retry_after=0.0, status=None, fault=True):
         super().__init__(msg)
         self.url, self.host, self.retry_after, self.status = url, host, retry_after, status
+        self.faulted = False            # (fault False: one attempt's error of a get(retry_fault="final"): _fault_final)
         # (no data there, a dropped prefetch: as it should be; a saved area's download ahead: no build waited on it)
-        if not isinstance(self, (NotFound, Deferred)) and not getattr(_quiet, "on", False):
+        fault = fault and not isinstance(self, (NotFound, Deferred)) and not getattr(_quiet, "on", False)
+        if fault:
             import revisit
             revisit.fault()             # (a build that goes on without it is not kept)
+            self.faulted = True
+        if jobtrace.ON:     # (BNGE_JOBTRACE, tq449: this error, a retried attempt's or the request's, and its fault)
+            jobtrace.nf_error(self, fault)
+
+
+def _fault_final(e):
+    """The one fault of a failed get(retry_fault="final") (tq457): at the logical call's exit, for its last error e
+    (None: it failed before any attempt failed, nothing to count), unless e already faulted (an admission error,
+    HostUnavailable between attempts: built faulting) or is no build's failure (NotFound, Deferred, a quiet request)."""
+    if (not isinstance(e, FetchError) or e.faulted or isinstance(e, (NotFound, Deferred))
+            or getattr(_quiet, "on", False)):
+        return
+    import revisit
+    revisit.fault()
+    e.faulted = True
 
 
 class NotFound(FetchError):
@@ -638,6 +700,11 @@ class BadResponse(FetchFailed):
     """A 200 that is not the data (an HTML error page from a tile host)."""
 
 
+class HtmlPage(BadResponse):
+    """A 2xx answer that is an HTML page where a binary policy's host should send data (_classify): the host answered,
+    with no file at that address (a CDN's fallback page; tq187: mtarchive.endpoint_session reads it as no binding)."""
+
+
 class TooLarge(BadResponse):
     """A body past the caller's max_bytes (Fetcher.get), on the wire or decoded: not read further, not asked again."""
 
@@ -664,6 +731,106 @@ def stale_ok(on=True):
         yield
     finally:
         _quiet.on = prev
+
+
+_htmlmiss = threading.local()   # set inside html_missing()
+
+
+@contextmanager
+def html_missing():
+    """with html_missing(): an HTML page a binary policy's host answers this thread's requests with is that host's
+    "no such file" (a CDN's fallback page: mtarchive's archives.json), raised as HtmlPage but, as a 404, no failure of
+    the host's breaker (tq187 final review: a missing binding counted toward opening the CDN host's circuit)."""
+    prev = getattr(_htmlmiss, "on", False)
+    _htmlmiss.on = True
+    try:
+        yield
+    finally:
+        _htmlmiss.on = prev
+
+
+class RequestCancelled(Exception):
+    """The caller abandoned this work. Host health and retry budgets are unaffected."""
+
+
+_window = ContextVar("fetch_window", default=None)
+
+
+class RequestWindow:
+    """An absolute monotonic deadline shared by all fetches in a refresh."""
+    def __init__(self, deadline, cancel):
+        self.deadline, self.cancel = deadline, cancel
+
+    def remaining(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0 or self.cancel.is_set():
+            raise RequestCancelled
+        return left
+
+    def acquire(self, lock, timeout=None):
+        end = time.monotonic() + timeout if timeout is not None else self.deadline
+        while True:
+            left = self.remaining()
+            if lock.acquire(timeout=max(0, min(0.05, left, end - time.monotonic()))):
+                return True
+            self.remaining()
+            if timeout is not None and time.monotonic() >= end:
+                return False
+
+    @contextmanager
+    def watch_socket(self, sock):
+        # getresponse and even read1 (chunk headers/trailers) may read repeatedly
+        # inside http.client. Wake a blocked read, including a silent connection.
+        done = threading.Event()
+
+        def watch():
+            while not done.wait(max(0, min(0.05, self.deadline - time.monotonic()))):
+                if self.cancel.is_set() or time.monotonic() >= self.deadline:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+
+        worker = threading.Thread(target=watch, daemon=True, name="fetch-deadline")
+        worker.start()
+        try:
+            yield
+        finally:
+            done.set()
+            worker.join()
+
+
+@contextmanager
+def request_window(deadline, cancel):
+    window = RequestWindow(deadline, cancel)
+    token = _window.set(window)
+    try:
+        yield window
+    finally:
+        _window.reset(token)
+
+
+@contextmanager
+def request_lock(lock):
+    window = _window.get()
+    if window is None:
+        lock.acquire()
+    else:
+        window.acquire(lock)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _pause(sleep, seconds):
+    window = _window.get()
+    if window is None:
+        sleep(seconds)
+    else:
+        window.cancel.wait(min(seconds, window.remaining()))
+        window.remaining()
 
 
 class Backoff:
@@ -774,7 +941,7 @@ class TokenBucket:
                 wait = self._bucket.take(self.clock(), deadline, floor)
             if wait is None or wait == 0.0:
                 return wait is not None
-            self.sleep(wait)
+            _pause(self.sleep, wait)
 
     def wait_time(self):
         with self.lock:
@@ -890,6 +1057,102 @@ def default_ssl_context():
         return make(11) if make is not None else ssl.create_default_context()
     except (TypeError, ValueError, ssl.SSLError):
         return None
+
+
+# System DNS and platform certificate verification can block without a usable
+# socket. Bound the workers that may outlive their caller in those OS calls.
+_DIAL_SLOTS = threading.BoundedSemaphore(4)
+
+
+class _WindowDial:
+    """Own a new connection until setup finishes or the requester abandons it."""
+    def __init__(self, window, conn):
+        self.window, self.conn = window, conn
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.interrupt = self.error = None
+        self.abandoned = False
+
+    def _tcp(self, address, timeout, source_address):
+        self.window.remaining()
+        addresses = socket.getaddrinfo(*address, 0, socket.SOCK_STREAM)
+        error = OSError("getaddrinfo returned an empty list")
+        for family, kind, proto, _, addr in addresses:
+            try:
+                with self.lock:
+                    self.window.remaining()
+                    if self.abandoned:
+                        raise RequestCancelled
+                    self.interrupt = sock = socket.socket(family, kind, proto)
+                sock.settimeout(min(timeout, self.window.remaining()))
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(addr)
+                with self.lock:
+                    sock.settimeout(min(timeout, self.window.remaining()))
+                    # http.client now owns sock. TLS detaches it, so keep a
+                    # duplicate for shutdown throughout proxy CONNECT and TLS.
+                    self.interrupt = sock.dup()
+                return sock
+            except OSError as exc:
+                error = exc
+            with self.lock:
+                self._disarm()
+        self.window.remaining()
+        raise error
+
+    def _disarm(self):
+        if self.interrupt is not None:
+            try:
+                self.interrupt.close()
+            except OSError:
+                pass
+            self.interrupt = None
+
+    def _run(self):
+        original = self.conn._create_connection
+        try:
+            self.conn._create_connection = self._tcp
+            self.conn.connect()  # http.client owns proxy headers, SNI and TLS verification
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            self.conn._create_connection = original
+            try:
+                with self.lock:
+                    self._disarm()
+                    discard = self.abandoned or self.error is not None
+                    self.done.set()
+                if discard:
+                    self.conn.close()
+            finally:
+                _DIAL_SLOTS.release()
+
+    def connect(self):
+        self.window.acquire(_DIAL_SLOTS)
+        try:
+            threading.Thread(target=self._run, daemon=True, name="fetch-connect").start()
+        except BaseException:
+            _DIAL_SLOTS.release()
+            raise
+        try:
+            while not self.done.wait(min(0.05, self.window.remaining())):
+                pass
+            self.window.remaining()
+        except BaseException:
+            with self.lock:
+                self.abandoned = True
+                if self.done.is_set() and self.error is None:
+                    self.conn.close()
+                elif self.interrupt is not None:
+                    try:
+                        self.interrupt.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    self._disarm()
+            raise
+        if self.error is not None:
+            raise self.error
 
 
 class HttpsTransport:
@@ -1068,8 +1331,12 @@ class HttpsTransport:
         context = self._tls12_context if tls12 else self._tls_context
         if tls12:
             key += ("tls12",)            # never reuse the socket from the failed TLS 1.3 attempt
+        window = _window.get()
         fresh = False                   # (once a reused connection failed: a new one)
         while True:
+            if window is not None:
+                connect_timeout = min(connect_timeout, window.remaining())
+                timeout = min(timeout, window.remaining())
             conn = None if fresh else self._take(key)
             reused = conn is not None
             if reused:                  # (this request's timeout, not the one the connection was opened with)
@@ -1107,11 +1374,26 @@ class HttpsTransport:
                         conn = http.client.HTTPSConnection(u.netloc, **kwargs)
                     else:
                         conn = http.client.HTTPConnection(u.netloc, timeout=connect_timeout)
+            if window is not None and conn.sock is None:
+                conn.timeout = connect_timeout
+                try:
+                    _WindowDial(window, conn).connect()
+                except (http.client.HTTPException, OSError):
+                    if not reused:
+                        raise
+                    fresh = True
+                    continue
+                conn.timeout = timeout
+            cleanup = ExitStack()
             try:
-                if not reused and connect_timeout != timeout:   # (connected within connect_timeout; reads: timeout)
+                if window is None and not reused and connect_timeout != timeout:
+                    conn.timeout = connect_timeout
                     conn.connect()
                     conn.timeout = timeout
                     conn.sock.settimeout(timeout)
+                if window is not None:
+                    conn.sock.settimeout(min(timeout, window.remaining()))
+                    cleanup.enter_context(window.watch_socket(conn.sock))
                 req_headers = dict(headers, Connection="keep-alive")
                 if proxy is not None and u.scheme == "http":
                     phost, pport, puser, ppass = proxy
@@ -1119,10 +1401,13 @@ class HttpsTransport:
                         req_headers["Proxy-Authorization"] = conn._proxy_auth
                     # absolute URL for the proxy
                     full_url = url
-                    conn.request("GET", full_url, headers=req_headers)
+                    conn.request(getattr(_body_cap, "method", "GET"), full_url, headers=req_headers)
                 else:
-                    conn.request("GET", path, headers=req_headers)
+                    conn.request(getattr(_body_cap, "method", "GET"), path, headers=req_headers)
                 r = conn.getresponse()
+                if window is not None:
+                    cleanup.callback(r.close)
+                    window.remaining()
                 ioprofiler.headers_received()
                 rh = {k.lower(): v for k, v in r.getheaders()}
                 if r.status == 200 and (headers or {}).get("Range") and \
@@ -1135,7 +1420,18 @@ class HttpsTransport:
                     conn.close()
                     return r.status, rh, b""
                 cap = getattr(_body_cap, "n", None)
-                body = r.read() if cap is None else r.read(cap + 1)     # (Fetcher.get's max_bytes: one byte past)
+                if window is None:
+                    body = r.read() if cap is None else r.read(cap + 1)
+                else:
+                    data = bytearray()
+                    while cap is None or len(data) <= cap:
+                        window.remaining()
+                        chunk = r.read1(65536 if cap is None else min(65536, cap + 1 - len(data)))
+                        if not chunk:
+                            break
+                        data.extend(chunk)
+                    window.remaining()
+                    body = bytes(data)
                 if cap is not None and len(body) <= cap and r.length:
                     # (a bounded read ends short at EOF without IncompleteRead: the declared length not met)
                     raise http.client.IncompleteRead(body, r.length)
@@ -1145,6 +1441,8 @@ class HttpsTransport:
                     return out
             except (http.client.HTTPException, OSError):
                 conn.close()
+                if window is not None:
+                    window.remaining()
                 if not reused:          # a fresh connection failed: that is the attempt's result (the
                     raise               # Fetcher retries through the bucket, with backoff)
                 fresh = True            # the server may have closed the idle keep-alive connection: reconnect once
@@ -1152,6 +1450,15 @@ class HttpsTransport:
             except BaseException:       # (not given back half read)
                 conn.close()
                 raise
+            finally:
+                cleanup.close()
+            if window is not None:
+                # The watcher has joined. Never pool a socket it shut down as the read finished.
+                try:
+                    window.remaining()
+                except RequestCancelled:
+                    conn.close()
+                    raise
             self._give(key, conn)
             return out
 
@@ -1409,7 +1716,7 @@ class SharedGate:
             slot = self._gate.slot()
             if slot is not None or self.clock() >= deadline:
                 return slot
-            self.sleep(SHARED_POLL_S)
+            _pause(self.sleep, SHARED_POLL_S)
 
     def acquire(self, kind, max_wait, url=None, host=None):
         """A slot and a token for one request: (the slot: release() it after the request, the seconds waited for
@@ -1437,7 +1744,7 @@ class SharedGate:
                     raise RateLimited(f"{host}: rate limited for {s:.1f} s (shared)", url, host, retry_after=s)
                 raise Deferred(f"{host}: bucket low (shared), {kind} dropped", url, host)
             if s > 0:
-                self.sleep(s)
+                _pause(self.sleep, s)
         except BaseException:
             self.release(fd)
             raise
@@ -1518,7 +1825,10 @@ class Fetcher:
         # bucket and breaker: get's lane)
         if "#" in host and host in self.policies:
             return self.policies[host]
-        return self.policies.get(host.split("#", 1)[0], self.default_policy)
+        base = host.split("#", 1)[0]
+        if RB_HOST.fullmatch(base):
+            return self.policies.get(base, RADIO_BROWSER_POLICY)
+        return self.policies.get(base, self.default_policy)
 
     def host(self, name):
         with self._lock:
@@ -1652,23 +1962,23 @@ class Fetcher:
 
     def _acquire_now(self, h, url, kind):
         p = h.policy
-        if kind == "urgent":
-            sem = h.urgent_sem if h.urgent_sem.acquire(blocking=False) else h.sem
-            if sem is h.sem and not h.sem.acquire(timeout=p.max_wait):
-                raise RateLimited(f"{h.name}: no free request slot within {p.max_wait:.0f} s", url, h.name)
-            if not h.bucket.take(p.max_wait):
+        if kind in ("urgent", "demand"):
+            window = _window.get()
+            if kind == "urgent" and h.urgent_sem.acquire(blocking=False):
+                sem = h.urgent_sem
+            else:
+                sem = h.sem
+                acquired = sem.acquire(timeout=p.max_wait) if window is None else window.acquire(sem, p.max_wait)
+                if not acquired:
+                    raise RateLimited(f"{h.name}: no free request slot within {p.max_wait:.0f} s", url, h.name)
+            try:
+                if not h.bucket.take(p.max_wait, floor=0.0 if kind == "urgent" else URGENT_TOKENS):
+                    wait = h.bucket.wait_time()
+                    raise RateLimited(f"{h.name}: rate limited for {wait:.1f} s", url, h.name, retry_after=wait)
+            except BaseException:
                 sem.release()
-                wait = h.bucket.wait_time()
-                raise RateLimited(f"{h.name}: rate limited for {wait:.1f} s", url, h.name, retry_after=wait)
+                raise
             return sem
-        if kind == "demand":
-            if not h.sem.acquire(timeout=p.max_wait):
-                raise RateLimited(f"{h.name}: no free request slot within {p.max_wait:.0f} s", url, h.name)
-            if not h.bucket.take(p.max_wait, floor=URGENT_TOKENS):
-                h.sem.release()
-                wait = h.bucket.wait_time()
-                raise RateLimited(f"{h.name}: rate limited for {wait:.1f} s", url, h.name, retry_after=wait)
-            return h.sem
         if not h.sem.acquire(blocking=False):
             self._bump(h, "deferred")
             raise Deferred(f"{h.name}: busy, {kind} dropped", url, h.name)
@@ -1706,35 +2016,59 @@ class Fetcher:
         with self._rng_lock:
             return self.rng.uniform(0.0, min(p.max_delay, p.base_delay * 2 ** attempt))
 
-    def get(self, url, *, kind="demand", headers=None, lane=None, max_bytes=None):
+    def get(self, url, *, kind="demand", headers=None, lane=None, max_bytes=None, retry_fault="attempt"):
         """GET url under its host's policy: a Response with status 2xx, or one of the errors above. lane: a name of
         its own (its own rate bucket, breaker and day's count under the host's policy): one kind of request whose
         failures must not shut another out (the status bar's town lookups and the map's search, GitHub #350).
         max_bytes: a body longer than this, on the wire or decoded, raises TooLarge (no more than one byte past it is
-        read; a small document from a host we do not control: the switch file)."""
+        read; a small document from a host we do not control: the switch file).
+        retry_fault: when a failure marks the running builds incomplete (revisit.fault). "attempt" (the default):
+        every failed attempt, a retry that then succeeds included. "final" (tq457; the IGN WFS lane, whose callers
+        check the page they get, roadz.wfs_page): once, when the logical request fails (its last attempt, a cancel
+        after a failed attempt); an attempt a later 2xx makes good faults nothing."""
+        if retry_fault not in ("attempt", "final"):
+            raise ValueError(f"retry_fault {retry_fault!r}: 'attempt' or 'final'")
+        if jobtrace.ON:     # (BNGE_JOBTRACE: the same request, timed by host; no path, query or header written)
+            return jobtrace.net(self._get_kind, url, kind, headers, lane, max_bytes, retry_fault)
+        return self._get_kind(url, kind, headers, lane, max_bytes, retry_fault)
+
+    def _get_kind(self, url, kind, headers, lane, max_bytes, retry_fault="attempt"):
+        """get() under its kind: a predownload quiet (its failures mark no build incomplete)."""
+        final = retry_fault == "final"
         if kind != "predownload":
-            return self._get(url, kind, headers, lane, max_bytes)
+            return self._get(url, kind, headers, lane, max_bytes, final=final)
         prev = getattr(_quiet, "on", False)
         _quiet.on = True        # (its failures mark no build incomplete: revisit.fault)
         try:
-            return self._get(url, kind, headers, lane, max_bytes)
+            return self._get(url, kind, headers, lane, max_bytes, final=final)
         finally:
             _quiet.on = prev
 
-    def _get(self, url, kind, headers, lane, max_bytes=None):
+    def head(self, url):
+        """Budgeted metadata probe. Return the redirect header to the caller without following it."""
+        return self._get(url, "demand", None, None, 0, head=True)
+
+    def _get(self, url, kind, headers, lane, max_bytes=None, head=False, final=False):
+        window = _window.get()
+        if window is not None:
+            window.remaining()
         h, probe = self._admit(url, kind, lane)
         p = h.policy
+        if p.max_bytes is not None:
+            max_bytes = p.max_bytes if max_bytes is None else min(max_bytes, p.max_bytes)
         attempts = 1 if probe else max(1, p.max_attempts)
         hd = self.headers(h.name, headers)
-        gz = p.gzip and not any(k.lower() in ("range", "accept-encoding") for k in hd)
+        gz = p.gzip and not head and not any(k.lower() in ("range", "accept-encoding") for k in hd)
         if gz:
             hd["Accept-Encoding"] = "gzip"
         err = None
+        # (BNGE_JOBTRACE, tq449: the FetchErrors of this request's attempts, retried or raised: jobtrace.nf_error)
+        nf = jobtrace.nf_begin() if jobtrace.ON else None
         try:
             for attempt in range(attempts):
                 if attempt:
                     self._bump(h, "retries")
-                    self.sleep(self._backoff(p, attempt - 1))
+                    _pause(self.sleep, self._backoff(p, attempt - 1))
                     ok, probe2, wait = h.breaker.allow()   # another worker may have opened it meanwhile
                     if not ok:
                         self._bump(h, "unavailable")
@@ -1742,25 +2076,31 @@ class Fetcher:
                                               h.name, retry_after=wait)
                     probe = probe or probe2
                 sem = self._acquire(h, url, kind)
-                gate, slot = shared_gate(h.name.split("#", 1)[0], p), None
-                try:
+                with ExitStack() as permits:
+                    permits.callback(sem.release)
+                    gate = shared_gate(h.name.split("#", 1)[0], p)
                     slot = self._gate_admit(h, gate, url, kind)
-                except BaseException:
-                    sem.release()       # (every way out without the request: the slot is this process's again)
-                    raise
-                try:
+                    permits.callback(SharedGate.release, slot)
                     self._count(h, "requests")
                     t0 = self.clock()
                     netstate.begin(h.name)  # (the loading line's "downloading" part, across the server's processes)
                     body = wire = None        # (wire: as it came, before _gunzip; what the counters count)
+                    permits.callback(lambda: netstate.end(len(wire) if wire else 0, h.name))
                     try:
                         _body_cap.n = max_bytes
+                        _body_cap.method = "HEAD" if head else "GET"
                         try:
-                            status, rh, body = ioprofiler.request(
-                                self.transport, url, hd,
-                                p.timeout if p.connect_timeout is None else (p.connect_timeout, p.timeout))
+                            if window is not None:
+                                window.remaining()
+                            to = p.timeout if p.connect_timeout is None else (p.connect_timeout, p.timeout)
+                            # (BNGE_JOBTRACE, tq449: this attempt's seconds and status in roadz's WFS record, wfs_get)
+                            status, rh, body = (jobtrace.net_try(ioprofiler.request, self.transport, url, hd, to)
+                                                if jobtrace.ON else ioprofiler.request(self.transport, url, hd, to))
                         finally:
                             _body_cap.n = None
+                            _body_cap.method = "GET"
+                        if window is not None:
+                            window.remaining()
                         wire = body
                         if max_bytes is not None and len(wire or b"") > max_bytes:
                             raise TooLarge(f"{url}: body past {max_bytes} bytes", url, h.name, status=status)
@@ -1774,32 +2114,32 @@ class Fetcher:
                         if max_bytes is None:       # (a gzip bomb: a failed attempt, as before)
                             self._failed(h, gate)
                             probe = False
-                            err = FetchFailed(f"{url}: {type(e).__name__}: {e}", url, h.name)
+                            err = FetchFailed(f"{url}: {type(e).__name__}: {e}", url, h.name, fault=not final)
                             continue
                         raise TooLarge(f"{url}: {e}", url, h.name, status=status) from None
                     except (http.client.HTTPException, OSError) as e:
                         self._count(h, "errors")
                         self._failed(h, gate)
                         probe = False
-                        err = FetchFailed(f"{url}: {type(e).__name__}: {e}", url, h.name)
+                        err = FetchFailed(f"{url}: {type(e).__name__}: {e}", url, h.name, fault=not final)
                         continue
                     elapsed = self.clock() - t0
                     if TEST_MBPS > 0 or TEST_LATENCY_S > 0:       # (testing: a slow connection)
                         want = TEST_LATENCY_S + (len(wire or b"") / (TEST_MBPS * 1e6) if TEST_MBPS > 0 else 0.0)
                         if want > elapsed:
-                            time.sleep(want - elapsed)
+                            _pause(time.sleep, want - elapsed)
                             elapsed = want
                     if wire and len(wire) >= RATE_MIN_BYTES and elapsed > 0:
                         with self._lock:
                             self._rates.append((t0 + elapsed, len(wire) / elapsed / 1e6))
                     if NETLOG:
                         _netlog(url, hd, status, wire)
-                finally:
-                    netstate.end(len(wire) if wire else 0, h.name)
-                    SharedGate.release(slot)
-                    sem.release()
+                if head and status in (301, 302, 303, 307, 308):
+                    self._count(h, "s3xx")
+                    self._succeeded(h)
+                    return Response(status, b"", rh, elapsed)
                 res = self._classify(h, url, status, {k.lower(): v for k, v in (rh or {}).items()}, body, elapsed,
-                                     len(wire or b""))
+                                     len(wire or b""), fault=not final)
                 probe = False               # the breaker has its verdict
                 if gate is not None:        # (the others hold off too: its Retry-After, its breaker opened here)
                     if isinstance(res, RateLimited) and res.retry_after:
@@ -1814,13 +2154,24 @@ class Fetcher:
                     raise res               # 400, 401, 403...: asking again will not help
                 err = res
             raise err
+        except BaseException as e:
+            if nf is not None:              # (the request's own failure: its record's stage "logical", nf_end)
+                nf["exc"] = e
+            # (final: the logical request's one fault, here at its exit: its own error's, or for an exit that is no
+            # FetchError (a cancelled request window) the last failed attempt's, if any; tq457)
+            if final:
+                _fault_final(e if isinstance(e, FetchError) else err)
+            raise
         finally:
             if probe:                       # dropped before the network answered: let the next one probe
                 h.breaker.release_probe()
+            if jobtrace.ON and nf is not None:
+                jobtrace.nf_end(nf)
 
-    def _classify(self, h, url, status, rh, body, elapsed, nbytes=None):
+    def _classify(self, h, url, status, rh, body, elapsed, nbytes=None, fault=True):
         """A Response (success) or the error for this attempt; updates counters and the breaker. nbytes: the bytes on
-        the wire (a gzip answer's, before decoding; default len(body))."""
+        the wire (a gzip answer's, before decoding; default len(body)). fault: the error built faulting (revisit.fault);
+        False from a get(retry_fault="final") only, whose exit faults once (_fault_final); session() keeps True."""
         p = h.policy
         self._count(h, "bytes", len(body or b"") if nbytes is None else nbytes)
         cls = f"s{status // 100}xx" if 200 <= status < 600 else "errors"
@@ -1829,8 +2180,12 @@ class Fetcher:
             ctype = rh.get("content-type", "")
             head = (body or b"")[:64].lstrip().lower()
             if p.binary and ("text/html" in ctype or head.startswith((b"<!doctype html", b"<html"))):
-                self._failed(h)
-                return BadResponse(f"{url}: an HTML page instead of data", url, h.name, status=status)
+                if getattr(_htmlmiss, "on", False):
+                    self._count(h, "s404")
+                    self._succeeded(h)      # (the host answered, with no file there: html_missing)
+                else:
+                    self._failed(h)
+                return HtmlPage(f"{url}: an HTML page instead of data", url, h.name, status=status, fault=fault)
             if p.slow_ms is not None and elapsed * 1000 > p.slow_ms:
                 self._failed(h)
             else:
@@ -1842,7 +2197,7 @@ class Fetcher:
         if status in (404, 410):
             self._count(h, "s404")
             self._succeeded(h)              # the host answered: it is healthy
-            return NotFound(f"{url}: HTTP {status}", url, h.name, status=status)
+            return NotFound(f"{url}: HTTP {status}", url, h.name, status=status, fault=fault)
         ra = parse_retry_after(rh.get("retry-after"), self.wall()) if status in (429, 503) else None
         if status == 429:
             self._count(h, "s429")
@@ -1852,15 +2207,15 @@ class Fetcher:
             self._count(h, "trips")
             log.warning("net: %s answered %d, Retry-After %.0f s: paused", h.name, status, ra)
             return RateLimited(f"{url}: HTTP {status}, retry after {ra:.0f} s", url, h.name, retry_after=ra,
-                               status=status)
+                               status=status, fault=fault)
         if 300 <= status < 400 and p.redirect_limited:
             self._failed(h)
-            return RateLimited(f"{url}: HTTP {status} redirect (rate limited)", url, h.name, status=status)
+            return RateLimited(f"{url}: HTTP {status} redirect (rate limited)", url, h.name, status=status, fault=fault)
         if status == 429:
             self._failed(h)
-            return RateLimited(f"{url}: HTTP 429", url, h.name, status=status)
+            return RateLimited(f"{url}: HTTP 429", url, h.name, status=status, fault=fault)
         self._failed(h)
-        return FetchFailed(f"{url}: HTTP {status}", url, h.name, status=status)
+        return FetchFailed(f"{url}: HTTP {status}", url, h.name, status=status, fault=fault)
 
     def _gate_admit(self, h, gate, url, kind):
         """The shared gate's slot for one attempt (None: no gate, or its files failed: this process's own limits

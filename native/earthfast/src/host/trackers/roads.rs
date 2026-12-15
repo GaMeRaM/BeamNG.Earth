@@ -387,6 +387,18 @@ pub(super) fn road_geo(
             .call_method1("union", (&redo,))?
             .cast_into()?
     };
+    // A rejected staged skin may be outside this pose's ordinary footprint.
+    let required = set(tr, "swap_required")?;
+    if !required.is_empty() {
+        // An unseen first send ceases to be mandatory once no focus or deck guard wants it.
+        let keep = wanted.call_method1("union", (&deck,))?
+            .call_method1("union", (dict(tr, "info")?.keys(),))?
+            .call_method1("union", (&sent,))?;
+        required.call_method1("intersection_update", (keep,))?;
+    }
+    let eligible = if required.is_empty() { eligible } else {
+        eligible.call_method1("union", (required.call_method1("difference", (&skins,))?,))?.cast_into()?
+    };
     let build_s = match tr.getattr("build_s").ok().filter(|v| v.is_truthy().unwrap_or(false)) {
         Some(v) => v.extract()?,
         None => roads.call_method0("reach_build_est")?.extract()?,
@@ -489,7 +501,7 @@ pub(super) fn road_geo(
             && foci.iter().all(|f| quad_dist(&q, f.at.0, f.at.1) > f.radius + h.tile)
     };
     for k in building.iter() {
-        if !wanted.contains(&k)? && far(k.extract()?) {
+        if !wanted.contains(&k)? && !required.contains(&k)? && far(k.extract()?) {
             super::cancel_road_build(tr, &k)?;
         }
     }
@@ -500,7 +512,15 @@ pub(super) fn road_geo(
     stuck.call0()?;
     let mut drops = Vec::new();
     for k in sent.iter() {
-        if !wanted.contains(&k)? && !building.contains(&k)? && far(k.extract()?) {
+        if wanted.contains(&k)? || building.contains(&k)? || required.contains(&k)? {
+            continue;
+        }
+        let (x, y): Key = k.extract()?;
+        let q = order.f.quad(geo.z, (x, y));
+        if quad_dist(&q, p.0, p.1) > drop_m
+            && view.is_none_or(|v| quad_dist(&q, v.0, v.1) > drop_m)
+            && foci.iter().all(|f| quad_dist(&q, f.at.0, f.at.1) > f.radius + h.tile)
+        {
             drops.push(k);
         }
     }

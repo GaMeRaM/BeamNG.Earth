@@ -57,3 +57,4 @@ tools/vector_canvas/node_modules/
 # Local browser verification artifacts
 .playwright-cli/
 output/playwright/
+native/dempack/target/

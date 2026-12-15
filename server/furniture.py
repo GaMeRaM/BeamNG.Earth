@@ -591,6 +591,16 @@ def give_way_arms(roads, signals=None, country=None, priority=None, stops=False)
     return out
 
 
+def _vertex_half(half, k):
+    """A deck's half width for the pavement outline: a scalar as a float, k-1 segment widths (RoadClearance's
+    other form) as k vertex widths, the wider of the segments at a vertex (never narrower than the ribbon)."""
+    h = np.asarray(half, np.float64)
+    if h.ndim == 0:
+        return float(h)
+    h = np.broadcast_to(h, (max(k - 1, 1),))
+    return np.maximum(np.append(h, h[-1]), np.insert(h, 0, h[0]))[:k]
+
+
 def junction_props(roads, box, curb_h=0.15, left_hand=False, decks=(), signals=None, country=None, priority=None,
                    ground=None, clearance=None, sign_obstacles=None, de_on=False, de_ctx=None, de_ctl=None):
     """Signals at the junctions with a mapped traffic signal (signals: mapped_signals'; None: at urban junctions of
@@ -685,7 +695,7 @@ def junction_props(roads, box, curb_h=0.15, left_hand=False, decks=(), signals=N
                 import signplacement
                 if paved is None:
                     paved = signplacement.pavement([(w, ln[:, :2]) for w, ln in lines] +
-                                                   [(float(h), np.asarray(pts, np.float64)[:, :2]) for pts, h in decks
+                                                   [(_vertex_half(h, len(pts)), np.asarray(pts, np.float64)[:, :2]) for pts, h in decks
                                                     if len(pts) >= 2])
                     arm_lines = {}
                     for afid, _, ap, _ in roads:
@@ -1092,18 +1102,23 @@ class Span(np.ndarray):
     yet the wire must go when that pole is culled (Codex's review of 1bc9f8cb). Used as the points themselves."""
     ends = None
     mounted = None
+    support_ids = None
+    span_id = None
 
 
-def with_ends(wires, a, b, la=None, lb=None):
+def with_ends(wires, a, b, la=None, lb=None, support_ids=None, span_id=None):
     """wires (points, or (points, radius)) of one span tagged with its support rows a (at the first point) and b (None:
     no support row there), and the rows mounted on them la, lb (a pole's arm, None for none): the whole assembly at
     each end, whose verdict is the support's (assembly_cull; Codex's review of 0cf9fd9b: a far pole culled for its
-    arm under a deck left the span)."""
+    arm under a deck left the span). support_ids identifies the two sites across tiles. span_id groups all
+    conductors of a physical span, including spans whose arms terminate on different gantries."""
     out = []
     for w in wires:
         pts, r = w if isinstance(w, tuple) else (w, None)
         span = np.asarray(pts).view(Span)
         span.ends = (None if a is None else list(a), None if b is None else list(b))
+        span.support_ids = support_ids
+        span.span_id = support_ids if span_id is None else span_id
         span.mounted = (None if la is None else list(la), None if lb is None else list(lb))
         out.append(span if r is None else (span, r))
     return out
@@ -1298,7 +1313,7 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
           signals=None, buried=0.0, region=None, lighting=None, country=None, priority=None, ground=None,
           clearance=None, development=None, pole_profile=None, pole_frame=None,
           sign_obstacles=None, defer_gore=False, obstacles=(), mapped_poles=None, de_on=False, de_ctx=None,
-          de_ctl=None, mapped_lamps=None):
+          de_ctl=None, mapped_lamps=None, bands=None):
     """Rows [group, x, y, z, yaw, scale, height, rank] (trees.lua's tile rows) of the lamps and poles of a
     tile box (x0, y0, x1, y1). roads: build_tile's (fid, spec, centreline (k, 3), lon); walks: its sidewalk
     runs (dicts with fid, pts, side, w); decks: the bridge decks over the tile [(centreline (k, 3), half
@@ -1423,7 +1438,7 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
                             round(yaw, 1), 1.0, pole_style.height, 0.0]
                     if not clearance.clear(pole):
                         if wires is not None and len(run_poles) > 1:
-                            wires.extend(_own_spans(run_poles, box, ground=ground))
+                            wires.extend(_own_spans(run_poles, box, bands, rows, ground=ground))
                         run_poles = []
                         continue
                     k = int(round((float(_project(line, q[None])[0]) - ph) / TOWN_POLE_SPACING))
@@ -1431,13 +1446,13 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
                              round(pole_z + POLE_LAMP_Z, 2), round(yaw, 1), 1.0, 1.1, 0.0]
                             if lamp_ok(fid) and pole_lamp(spec.cls, k, region) else None)
                     # (with its arm: the next tile's span to it goes when the arm culls the pole there)
-                    run_poles.append((pole[1], pole[2], pole[3], pole[4], pole_style, lamp))
+                    run_poles.append((pole[1], pole[2], pole[3], pole[4], pole_style, lamp, (fid, side, k)))
                     if _owns(box, q[0], q[1]):
                         rows.append(pole)
                         if lamp is not None:
                             rows.append(lamp)
                 if wires is not None and len(run_poles) > 1:
-                    wires.extend(_own_spans(run_poles, box, ground=ground))
+                    wires.extend(_own_spans(run_poles, box, bands, rows, ground=ground))
             rule = None
         if rule is not None and lighting.get(fid) != "no":
             spacing, both = rule
@@ -1517,7 +1532,7 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
             inside = _owns(box, q[0], q[1])
             if on_bed(q):
                 if len(run) > 1 and wires is not None:
-                    wires.extend(_own_spans(run, box, ground=ground))
+                    wires.extend(_own_spans(run, box, bands, rows, ground=ground))
                 run = []
                 continue
             if not poles:                   # buried lines: lamp posts, their arms over the road
@@ -1543,19 +1558,19 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
                     round(yaw, 1), 1.0, pole_style.height, 0.0]
             if not clearance.clear(pole):
                 if len(run) > 1 and wires is not None:
-                    wires.extend(_own_spans(run, box, ground=ground))
+                    wires.extend(_own_spans(run, box, bands, rows, ground=ground))
                 run = []
                 continue
             lamp = ([G_POLELAMP, round(float(q[0]), 2), round(float(q[1]), 2),
                      round(pole_z + POLE_LAMP_Z, 2), round(yaw, 1), 1.0, 1.1, 0.0]
                     if drawn and pole_lamp(spec.cls, k, region) else None)
-            run.append((pole[1], pole[2], pole[3], pole[4], pole_style, lamp))
+            run.append((pole[1], pole[2], pole[3], pole[4], pole_style, lamp, (fid, side, k)))
             if inside:
                 rows.append(pole)
                 if lamp is not None:
                     rows.append(lamp)
         if len(run) > 1 and wires is not None:
-            wires.extend(_own_spans(run, box, ground=ground))
+            wires.extend(_own_spans(run, box, bands, rows, ground=ground))
     rows = _plant_roadside_lamps(rows, roadside_lamps, ground)
     if ru:
         rows = ruinfra.localize(rows)
@@ -1565,7 +1580,7 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
     if poleprofiles.kit_enabled(pole_profile):
         import regionalmarkers
         country_at=poleprofiles.country_selector(pole_profile,pole_frame)
-        rows.extend(regionalmarkers.place(roads, box, country_at, lighting=lighting))
+        rows.extend(regionalmarkers.place(roads, box, country_at, lighting=lighting, bands=bands))
         import regionalstops
         rows=regionalstops.localize(rows,pole_profile,pole_frame,country_at)
         import regionaltraffic
@@ -1614,28 +1629,33 @@ def _support_row(p):
     return [p[4].group, p[0], p[1], p[2], p[3], 1.0, p[4].height, 0.0]
 
 
-def _own_spans(run, box, wire_anchors=None, ground=None):
+def _own_spans(run, box, bands=None, rows=None, ground=None):
     """The wires of the spans of a run of poles that start in the tile (each span drawn by one tile)."""
-    x0, y0, x1, y1 = box
-    out = []
+    out, context = [], []
     for a, b in zip(run[:-1], run[1:]):
-        if _owns(box, a[0], a[1]):
-            sa, sb = a[4], b[4]
-            if (sa.wire_anchors, sa.wire_radius) == (sb.wire_anchors, sb.wire_radius):
-                for wire in wire_lines([a[:4], b[:4]], sa.wire_anchors, sa.wire_radius):
-                    line = wire[0] if isinstance(wire, tuple) else wire
-                    if ground is not None:
-                        try:
-                            terrain = np.asarray(ground(line[:, 0], line[:, 1]), np.float64)
-                        except Exception:
-                            out.extend(with_ends([wire], _support_row(a), _support_row(b),
-                                                 a[5] if len(a) > 5 else None, b[5] if len(b) > 5 else None))
-                            continue
-                        if not np.isfinite(terrain).all() or np.any(line[:, 2] < terrain + 5.):
-                            continue
-                    out.extend(with_ends([wire], _support_row(a), _support_row(b),
-                                                 a[5] if len(a) > 5 else None, b[5] if len(b) > 5 else None))
-            # Different electrical layouts (three conductors / one bundle): terminate
-            # the run here. Inventing a three-to-one electrical connection is misleading;
-            # dedicated transition hardware is outside this visual prototype's scope.
+        owned = _owns(box, a[0], a[1])
+        if not owned and (bands is None or not _owns(box, b[0], b[1])):
+            continue
+        sa, sb = a[4], b[4]
+        if (sa.wire_anchors, sa.wire_radius) != (sb.wire_anchors, sb.wire_radius):
+            continue  # Different electrical layouts terminate here.
+        pair = (a[6], b[6]) if bands is not None else None
+        span = with_ends(wire_lines([a[:4], b[:4]], sa.wire_anchors, sa.wire_radius),
+                         _support_row(a), _support_row(b), a[5] if len(a) > 5 else None, b[5] if len(b) > 5 else None, pair)
+        if ground is not None:
+            for wire in span:
+                line = wire[0]
+                try:
+                    terrain = np.asarray(ground(line[:, 0], line[:, 1]), np.float64)
+                except Exception:
+                    continue
+                if not np.isfinite(terrain).all() or np.any(line[:, 2] < terrain + 5.):
+                    span = []
+                    break
+        if bands is not None:
+            context.extend(span)
+        if owned:
+            out.extend(span)
+    if bands is not None:
+        bands.clear_wires(rows, out, context)
     return out
