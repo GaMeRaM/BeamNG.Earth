@@ -322,7 +322,7 @@ def _call(fn, args, kwargs):
 
 
 def _owned_call(fn, args, kwargs, slot):
-    """Cancellation scope inside the executor's ordinary budget/profiler wrapper."""
+    """Cancellation scope inside the executor's budget wrapper."""
     import workcancel
     with workcancel.worker_scope(slot):
         workcancel.checkpoint()
@@ -343,8 +343,10 @@ def _running(proc):
         getattr(getattr(proc, "_popen", None), "returncode", None) is None
 
 
-def _shedding(submit):
+def _shedding(submit, cancel_slot=None):
     """pool.submit with every job wrapped in _call."""
+    if cancel_slot is not None:
+        return lambda fn, *args, **kwargs: submit(_call, _owned_call, (fn, args, kwargs, cancel_slot), {})
     return lambda fn, *args, **kwargs: submit(_call, fn, args, kwargs)
 
 
@@ -947,6 +949,10 @@ class RespawningPool:
         stated residual (a)), an interrupt as raised. A poisoned executor is shut down once no job is on its way to
         it (Codex r259b-ram P2) and made again for the jobs after it (_renewed take=False; after an interrupt by the
         next job's look)."""
+        # Profile the original job. Apply its cancellation scope at dispatch, including retries.
+        cancel_slot = None
+        if fn is _owned_call:
+            fn, args, kwargs, cancel_slot = args
         first = True
         while True:
             fut = error = None
@@ -957,7 +963,7 @@ class RespawningPool:
                     # callback there, it would wait for good for the lock that thread holds: rule 8)
                     raise BrokenProcessPool(f"{self.name} executor broken")
                 called = True
-                fut = runtimeprofiler.collector.submit(_shedding(cell.ex.submit), self.name, fn, args, kwargs)
+                fut = runtimeprofiler.collector.submit(_shedding(cell.ex.submit, cancel_slot), self.name, fn, args, kwargs)
                 if not _dispatching(cell.ex):
                     fut, error = None, BrokenProcessPool(f"{self.name}: its executor's manager thread did not start")
             except BaseException as e:
